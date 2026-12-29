@@ -34,6 +34,18 @@ def test_history_reasoning_split(renderer):
     assert "r1" in texts[0] and "r2" in texts[1]
 
 
+def test_train_on_last_with_reasoning_in_history(renderer):
+    rec = ensure_record({"train_on": "last", "messages": [
+        {"role": "user", "content": "a"}, {"role": "assistant", "reasoning": "first thought", "content": "first answer"},
+        {"role": "user", "content": "b"}, {"role": "assistant", "reasoning": "second thought", "content": "second answer"},
+        {"role": "user", "content": "c"}, {"role": "assistant", "reasoning": "third thought", "content": "third answer"}]})
+    samples = renderer.encode(rec)
+    assert len(samples) == 1
+    trained = renderer.tokenizer.decode([t for t, l in zip(samples[0].input_ids, samples[0].labels) if l != -100])
+    assert "third thought" in trained and "third answer" in trained
+    assert "first" not in trained and "second" not in trained
+
+
 def test_tools_documents_and_mid_system(renderer):
     rec = {"documents": [{"title": "Doc", "text": "Hops add bitterness."}],
            "tools": [{"name": "calc", "description": "math", "parameters": {"type": "object", "properties": {"x": {"type": "number"}}}}],
