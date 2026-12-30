@@ -19,7 +19,7 @@ def test_assistant_only_loss_and_empty_think_excluded(renderer):
     rec = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello!"}]}
     assert trained_text(renderer, rec) == "Hello!<|im_end|>"
     sample = renderer.encode(ensure_record(rec))[0]
-    decoded = renderer.tokenizer.decode([t for t, l in zip(sample.input_ids, sample.labels) if l != -100])
+    decoded = renderer.tokenizer.decode([t for t, lab in zip(sample.input_ids, sample.labels, strict=True) if lab != -100])
     assert decoded == "Hello!<|im_end|>"
 
 
@@ -30,7 +30,7 @@ def test_history_reasoning_split(renderer):
     assert renderer.drops_history_reasoning
     samples = renderer.encode(rec)
     assert len(samples) == 2
-    texts = [renderer.tokenizer.decode([t for t, l in zip(s.input_ids, s.labels) if l != -100]) for s in samples]
+    texts = [renderer.tokenizer.decode([t for t, lab in zip(s.input_ids, s.labels, strict=True) if lab != -100]) for s in samples]
     assert "r1" in texts[0] and "r2" in texts[1]
 
 
@@ -65,14 +65,14 @@ def test_train_on_last_and_all(renderer):
 def test_preference_pair(renderer):
     pair = renderer.encode_preference(ensure_record({"messages": [{"role": "user", "content": "joke"}], "chosen": "funny", "rejected": "no"}))
     tok = renderer.tokenizer
-    chosen = tok.decode([t for t, l in zip(pair.chosen_ids, pair.chosen_labels) if l != -100])
-    rejected = tok.decode([t for t, l in zip(pair.rejected_ids, pair.rejected_labels) if l != -100])
+    chosen = tok.decode([t for t, lab in zip(pair.chosen_ids, pair.chosen_labels, strict=True) if lab != -100])
+    rejected = tok.decode([t for t, lab in zip(pair.rejected_ids, pair.rejected_labels, strict=True) if lab != -100])
     assert chosen == "funny<|im_end|>" and rejected == "no<|im_end|>"
 
 
 def test_completion_and_cpt(renderer):
     s = renderer.encode(ensure_record({"prompt": "def f():", "completion": " return 1"}))[0]
-    assert renderer.tokenizer.decode([t for t, l in zip(s.input_ids, s.labels) if l != -100]).startswith(" return 1")
+    assert renderer.tokenizer.decode([t for t, lab in zip(s.input_ids, s.labels, strict=True) if lab != -100]).startswith(" return 1")
     docs = [ensure_record({"text": "word " * 50}) for _ in range(10)]
     renderer.max_len = 64
     samples, counts = encode_cpt(renderer, docs)

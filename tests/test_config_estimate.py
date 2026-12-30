@@ -1,8 +1,8 @@
-import pytest
+import json
 
 from brewery_ai.hardware.estimate import TrainShape, autofit, estimate_memory, fitting_gpus
 from brewery_ai.models.registry import get_model
-from brewery_ai.train.config import TrainJob, build_job, total_steps, validate_job
+from brewery_ai.train.config import TrainJob, build_job, total_steps
 
 
 def make(model_id="Qwen/Qwen3-8B", method="lora", objective="sft", **kw):
@@ -67,3 +67,15 @@ def test_memory_estimates_are_monotonic_and_fit():
     assert not autofit(m, TrainShape("full", seq_len=4096), vram_gb=24, effective_batch=16).ok
     rentals = fitting_gpus(m, TrainShape("qlora", seq_len=1024))
     assert rentals and all("T4" not in r["gpu"] and "V100" not in r["gpu"] for r in rentals)
+
+
+def test_shape_for_job_reads_sample_tokens_from_the_data_file(tmp_path):
+    from brewery_ai.hardware.estimate import shape_for_job
+
+    data = tmp_path / "train.jsonl"
+    data.write_text(chr(10).join(json.dumps({"messages": [{"role": "user", "content": "hi"}]}) for _ in range(10)), encoding="utf-8")
+    _, job, _ = make(train_path=str(data), overrides={"max_seq_len": 4096})
+    shape = shape_for_job(job, tmp_path)
+    assert shape.sample_tokens is not None and shape.sample_tokens < 4096
+    _, missing, _ = make(train_path="data/does-not-exist.jsonl", overrides={"max_seq_len": 4096})
+    assert shape_for_job(missing, tmp_path).sample_tokens is None

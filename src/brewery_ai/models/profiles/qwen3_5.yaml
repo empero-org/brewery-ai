@@ -2,6 +2,7 @@ family: qwen3_5
 display_name: Qwen3.5
 vendor: Alibaba Qwen
 modality: text
+primary_category: text.reasoning
 summary: >-
   Qwen3.5 dense models (Feb 2026) and architecture-identical successors (Qwen3.6, Qwen3.8,
   Empero distills). Hybrid attention: 3 of every 4 layers use Gated DeltaNet linear

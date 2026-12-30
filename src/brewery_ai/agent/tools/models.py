@@ -18,10 +18,11 @@ def _range(r) -> dict[str, Any] | None:
 @tool(
     "list_base_models",
     """List the base models this Brewery version can fine-tune, with size, licence, gating and allowed methods.
-Filter by modality (text/image), family, or maximum size in billions of parameters.""",
+Filter by modality (text/image), family, or maximum size in billions of parameters.
+Any other Hugging Face text model id can also be used directly: it gets a generic, conservative profile.""",
     {
         "modality": {"type": "string", "enum": ["text", "image"]},
-        "family": {"type": "string", "description": "qwen3, qwen3_5, qwen3_5_moe, llama3, gemma3, gemma4, qwen_image"},
+        "family": {"type": "string", "description": "e.g. qwen3, llama3, gemma3, qwen_image; omit to list all"},
         "max_params_b": {"type": "number"},
         "include_base": {"type": "boolean", "description": "Include raw pretrained (non-chat) checkpoints. Default false."},
     },

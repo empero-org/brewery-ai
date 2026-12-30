@@ -2,7 +2,7 @@
 
 ETF is Brewery's native training-data layout: plain ``.jsonl``, one JSON
 object ("record") per line. Every field except the one that defines the record
-kind is optional — leave out what you don't need. Four record kinds exist:
+kind is optional — leave out what you don't need. Six record kinds exist:
 
 * **trace** — a conversation (``messages``), optionally with a system prompt,
   tool schemas, tool calls/results, reasoning, RAG documents, per-message loss
@@ -20,6 +20,10 @@ kind is optional — leave out what you don't need. Four record kinds exist:
   completion only): ``{"prompt": "def add(a, b):", "completion": " return a + b"}``
 * **image** — an image for text-to-image training:
   ``{"image": "images/0001.png", "caption": "a photo of sks corgi"}``
+* **embedding** — a contrastive triplet for embedding/classifier training (P4.2):
+  ``{"anchor": "query", "positive": "matching text", "negative": "non-matching text"}``
+* **image_edit** — an instruction pair for image-editing LoRA training (P4.4):
+  ``{"source_image": "before.png", "instruction": "make it snowy", "target_image": "after.png"}``
 
 The full specification lives in ``docs/etf.md`` and as JSON Schema in
 ``etf.schema.json``. This module validates raw records and produces the
@@ -34,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 ETF_VERSION = 1
-KINDS = ("trace", "text", "completion", "image")
+KINDS = ("trace", "text", "completion", "image", "embedding", "image_edit")
 ROLES = ("system", "user", "assistant", "tool")
 TRAIN_ON = ("assistant", "last", "all")
 
@@ -212,7 +216,7 @@ def _normalize_tool_calls(raw: Any, issues: list[Issue], index: int, counter: li
         if not isinstance(item, dict):
             issues.append(Issue("error", "bad_tool_calls", "each tool call must be an object", index))
             continue
-        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        fn: dict[str, Any] = item["function"] if isinstance(item.get("function"), dict) else item
         name = fn.get("name")
         if not isinstance(name, str) or not name.strip():
             issues.append(Issue("error", "bad_tool_calls", "tool call without a name", index))
@@ -252,7 +256,7 @@ def normalize_tools(raw: Any, issues: list[Issue] | None = None) -> list[dict[st
         if not isinstance(spec, dict):
             issues.append(Issue("error", "bad_tools", "each tool schema must be an object"))
             continue
-        fn = spec.get("function") if isinstance(spec.get("function"), dict) else spec
+        fn: dict[str, Any] = spec["function"] if isinstance(spec.get("function"), dict) else spec
         name = fn.get("name")
         if not isinstance(name, str) or not name:
             issues.append(Issue("error", "bad_tools", "tool schema without a name"))
@@ -284,7 +288,7 @@ def _normalize_documents(raw: Any, issues: list[Issue]) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         issues.append(Issue("error", "bad_documents", "documents must be a list"))
         return []
-    docs = []
+    docs: list[dict[str, Any]] = []
     for d in raw:
         if isinstance(d, str):
             docs.append({"text": d})
@@ -459,8 +463,11 @@ def _normalize_trace(raw: dict[str, Any], issues: list[Issue]) -> dict[str, Any]
         record["chosen"] = chosen
     if rejected:
         record["rejected"] = rejected
-    if isinstance(raw.get("label"), bool):
-        record["label"] = raw["label"]
+    label = raw.get("label")
+    if isinstance(label, (bool, int, float)) and label in (0, 1):  # true/false, 1/0 or 1.0/0.0
+        record["label"] = bool(label)
+    elif label is not None:
+        issues.append(Issue("warning", "bad_label", f"label must be true/false or 1/0, got {label!r}; ignored (KTO skips records without a label)"))
 
     if not chosen:
         while messages and messages[-1]["role"] not in ("assistant",):
@@ -512,6 +519,10 @@ def detect_kind(raw: dict[str, Any]) -> str | None:
         found.append("completion")
     if "image" in raw:
         found.append("image")
+    if "anchor" in raw and "positive" in raw:
+        found.append("embedding")
+    if "source_image" in raw:
+        found.append("image_edit")
     if len(found) != 1:
         return None if not found else "ambiguous"
     return found[0]
@@ -547,7 +558,7 @@ def normalize_record(raw: Any) -> tuple[dict[str, Any] | None, list[Issue]]:
         if not completion.strip():
             return None, [Issue("error", "empty_completion", "completion is empty")]
         record = {"prompt": prompt, "completion": completion}
-    else:
+    elif kind == "image":
         image = raw.get("image")
         if not isinstance(image, str) or not image.strip():
             return None, [Issue("error", "bad_image", "image must be a non-empty path or URL")]
@@ -570,6 +581,28 @@ def normalize_record(raw: Any) -> tuple[dict[str, Any] | None, list[Issue]]:
                 record["references"] = refs
         if not record["caption"]:
             issues.append(Issue("warning", "empty_caption", "image has no caption"))
+    elif kind == "embedding":
+        anchor, positive = raw.get("anchor"), raw.get("positive")
+        if not isinstance(anchor, str) or not anchor.strip():
+            return None, [Issue("error", "bad_anchor", "embedding record needs a non-empty 'anchor' string")]
+        if not isinstance(positive, str) or not positive.strip():
+            return None, [Issue("error", "bad_positive", "embedding record needs a non-empty 'positive' string")]
+        record = {"anchor": anchor.strip(), "positive": positive.strip()}
+        negative = raw.get("negative")
+        if isinstance(negative, str) and negative.strip():
+            record["negative"] = negative.strip()
+    elif kind == "image_edit":
+        source, instruction = raw.get("source_image"), raw.get("instruction")
+        if not isinstance(source, str) or not source.strip():
+            return None, [Issue("error", "bad_source_image", "image_edit record needs a non-empty 'source_image' path")]
+        if not isinstance(instruction, str) or not instruction.strip():
+            return None, [Issue("error", "bad_instruction", "image_edit record needs a non-empty 'instruction' string")]
+        record = {"source_image": source.strip(), "instruction": instruction.strip()}
+        target = raw.get("target_image")
+        if isinstance(target, str) and target.strip():
+            record["target_image"] = target.strip()
+        else:
+            issues.append(Issue("warning", "missing_target", "image_edit record has no 'target_image' (the edited result)"))
 
     if record is None:
         return None, issues
@@ -593,6 +626,10 @@ def ensure_record(raw: Any) -> dict[str, Any]:
 def record_kind(record: dict[str, Any]) -> str:
     if "messages" in record:
         return "trace"
+    if "anchor" in record:
+        return "embedding"
+    if "source_image" in record:
+        return "image_edit"
     if "image" in record:
         return "image"
     if "completion" in record:
@@ -620,6 +657,10 @@ def record_fingerprint(record: dict[str, Any]) -> str:
         payload = [record["image"], record.get("caption", ""), record.get("captions"), record.get("references")]
     elif kind == "completion":
         payload = [record["prompt"], record["completion"]]
+    elif kind == "embedding":
+        payload = [record["anchor"], record["positive"], record.get("negative", "")]
+    elif kind == "image_edit":
+        payload = [record["source_image"], record["instruction"], record.get("target_image", "")]
     else:
         payload = record["text"].strip()
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")

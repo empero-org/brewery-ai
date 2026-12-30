@@ -2,6 +2,7 @@ family: qwen3_5_moe
 display_name: Qwen3.5 MoE
 vendor: Alibaba Qwen
 modality: text
+primary_category: text.moe
 summary: >-
   Sparse mixture-of-experts Qwen3.5 (35B total, ~3.5B active per token). Fast inference
   for its quality, but every expert has to sit in GPU memory while training.

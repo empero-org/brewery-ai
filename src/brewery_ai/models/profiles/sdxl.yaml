@@ -1,0 +1,53 @@
+family: sdxl
+display_name: SDXL
+vendor: Stability AI
+modality: image
+primary_category: image.generation
+summary: >-
+  SDXL 1.0 base: a latent-diffusion text-to-image model (~2.6B UNet + VAE + two CLIP-style
+  text encoders). Brewery trains LoRA adapters that teach it a style, a character or an
+  object. The image preview + /gallery machinery is model-agnostic and works for any image
+  family; the pipeline / LoRA-target config below is verified against diffusers 0.43 (the
+  classes exist, and to_q/to_k/to_v/to_out.0/conv_in/conv_out are real UNet modules peft can
+  target). train/image.py carries a dedicated SDXL path (dual-encoder caption caching, DDPM
+  epsilon loss with text_embeds + time_ids conditioning, unet-prefixed LoRA saving); a real run
+  needs the ~7 GB of weights on a GPU.
+license:
+  id: openrail++-m
+  name: CreativeML Open RAIL++-M License
+  url: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md
+  hub_id: openrail++-m
+  attribution: Built with SDXL
+requirements:
+  transformers: ">=4.41"
+  packages:
+    - "diffusers>=0.27"
+    - "pillow>=10"
+loading:
+  bf16_required: true
+pipeline:
+  kind: sdxl
+  pipeline_class: StableDiffusionXLPipeline
+  vae_class: AutoencoderKL
+  unet_class: UNet2DConditionModel
+  inference_steps: 30
+lora_targets:
+  default: [to_q, to_k, to_v, to_out.0]
+  full_block: [to_q, to_k, to_v, to_out.0, conv_in, conv_out]
+guidelines:
+  lora:
+    learning_rate: {min: 1.0e-6, max: 3.0e-4, default: 1.0e-4, recommended: [5.0e-5, 1.5e-4]}
+    max_steps: {min: 50, max: 10000, default: 1000, recommended: [300, 2500]}
+    resolution: {choices: [512, 768, 1024], default: 1024}
+notes:
+  - "Config verified against diffusers 0.43.0 (tests/test_sdxl_profile.py): the pipeline/VAE/UNet classes exist and both LoRA presets map to real UNet2DConditionModel modules peft injects. The SDXL training path in train/image.py is implemented and unit-covered (tests/test_sdxl_training.py): dual-encoder caption caching, DDPM epsilon loss with text_embeds + time_ids conditioning, unet-subfolder loading, unet-prefixed LoRA saving, and preview rendering."
+  - "Use 10-50 good, varied images, each with a caption plus one unique trigger word (e.g. 'sks corgi')."
+  - "The VRAM estimator sizes the feature-caching peak from text_encoder_params_b/vae_params_b; with the SDXL values a 512px LoRA estimates ~9 GB (measured 5.78 GB peak on an RTX 5070 Ti laptop GPU). The image formula stays conservative for UNet architectures - it was calibrated on Qwen-Image's double-stream DiT."
+variants:
+  - id: stabilityai/stable-diffusion-xl-base-1.0
+    label: SDXL 1.0 base
+    kind: image
+    params_b: 2.6
+    text_encoder_params_b: 0.82  # CLIP ViT-L/14 (~123M) + OpenCLIP ViT-bigG/14 (~695M)
+    vae_params_b: 0.085          # AutoencoderKL (~85M)
+    recommended: true

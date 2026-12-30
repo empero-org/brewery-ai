@@ -6,9 +6,10 @@ import gzip
 import io
 import json
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 from brewery_ai.etf.schema import Issue, normalize_record
 
@@ -55,6 +56,22 @@ def read_records(path: str | Path, limit: int | None = None) -> list[dict[str, A
         if limit is not None and len(out) >= limit:
             break
     return out
+
+
+def drop_report(path: str | Path) -> dict[str, int]:
+    "Counts of the records iter_records skips, keyed by the reason (invalid JSON or the first issue)."
+    reasons: dict[str, int] = {}
+    for _lineno, raw in iter_raw(path):
+        if isinstance(raw, Exception):
+            key = "invalid JSON"
+        else:
+            record, issues = normalize_record(raw)
+            if record is not None:
+                continue
+            key = str(issues[0]) if issues else "invalid record"
+            key = key[:80]
+        reasons[key] = reasons.get(key, 0) + 1
+    return reasons
 
 
 def write_records(path: str | Path, records: Iterable[dict[str, Any]]) -> int:
@@ -134,7 +151,7 @@ def validate_file(path: str | Path, max_examples: int = 8) -> ValidationReport:
             report.invalid += 1
             report.errors["invalid_json"] += 1
             if len(report.examples) < max_examples:
-                report.examples.append(f"line {lineno}: invalid JSON ({raw.msg})")
+                report.examples.append(f"line {lineno}: invalid JSON ({getattr(raw, 'msg', raw)})")
             continue
         record, issues = normalize_record(raw)
         for issue in issues:

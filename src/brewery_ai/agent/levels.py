@@ -50,5 +50,28 @@ LEVELS: dict[str, Level] = {
 DEFAULT_LEVEL = "hobbyist"
 
 
+def resolve_level(value: str | None) -> str | None:
+    """Map a user-supplied level to a level key.
+
+    Accepts the key ("builder"), the 1-based menu number ("3"), or the menu
+    title ("🛠️ Builder"). Returns None when the value names no level, so the
+    caller can fall back to asking.
+    """
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.lower() in LEVELS:
+        return text.lower()
+    for lv in LEVELS.values():
+        if text == lv.title or text.lower() == lv.label.lower():
+            return lv.key
+    if text.isdigit():
+        order = list(LEVELS)
+        index = int(text) - 1
+        if 0 <= index < len(order):
+            return order[index]
+    return None
+
+
 def get_level(key: str | None) -> Level:
     return LEVELS.get(key or DEFAULT_LEVEL, LEVELS[DEFAULT_LEVEL])

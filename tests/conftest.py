@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from pathlib import Path
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -59,27 +59,50 @@ def tiny_model(tiny_model_dir):
     return from_snapshot(snap)
 
 
+class _FakeConsole:
+    """Captures `ui.console.print(...)` output into the FakeUI log."""
+
+    def __init__(self, ui: FakeUI):
+        self._ui = ui
+
+    def print(self, *args: Any, **kwargs: Any) -> None:
+        text = " ".join(str(a) for a in args)
+        self._ui.log.append(("print", text))
+
+
 class FakeUI:
     """Scripted stand-in for ConsoleUI."""
 
     interactive = False
+    thinking_mode = "on"
 
     def __init__(self, answers: list[Any] | None = None, confirm: bool = True):
         self.answers = list(answers or [])
         self.confirm_answer = confirm
         self.log: list[tuple[str, Any]] = []
+        # Rich Console stand-in: the REPL prints through ui.console.print(...)
+        self.console = _FakeConsole(self)
 
     def _next(self, default=None):
         return self.answers.pop(0) if self.answers else default
 
     def stream(self, chunk): self.log.append(("stream", chunk))
     def end_stream(self): pass
+    def banner(self, text): self.log.append(("banner", text))
+    def read_input(self, prompt=""):
+        """Pop the next scripted answer; raise EOFError when the script runs out (like Ctrl+D)."""
+        if not self.answers:
+            raise EOFError
+        return self.answers.pop(0)
     def progress(self, note): self.log.append(("progress", note))
     def tool_started(self, name, args): self.log.append(("tool", name))
     def tool_finished(self, name, is_error, text): self.log.append(("tool_done", (name, is_error)))
     def warn(self, m): self.log.append(("warn", m))
     def error(self, m): self.log.append(("error", m))
-    def choose(self, question, options, *, allow_other=True, multi=False): return self._next(options[0]["label"] if options else None)
+    def choose(self, question, options, *, allow_other=True, multi=False):
+        self.log.append(("choose", question))
+        self.log.append(("options", options))
+        return self._next(options[0]["label"] if options else None)
     def confirm(self, question, *, default=False, details=None):
         self.log.append(("confirm", question))
         return self.confirm_answer
@@ -87,7 +110,9 @@ class FakeUI:
     def secret(self, question): return self._next("")
     def info(self, message, *, title=None, style="info"): self.log.append(("info", message))
     def markdown(self, text): self.log.append(("markdown", text))
-    def table(self, title, columns, rows): self.log.append(("table", title))
+    def table(self, title, columns, rows):
+        self.log.append(("table", title))
+        self.log.append(("table_rows", rows))
     def segments(self, title, segments): self.log.append(("segments", segments))
     def pick_better(self, prompt, a, b, index, total): return self._next("A")
     def watch(self, poll, *, interval=10.0, timeout_s=None):
@@ -98,8 +123,6 @@ class FakeUI:
                 return st
             time.sleep(0.5)
         return st
-
-    from contextlib import contextmanager
 
     @contextmanager
     def activity(self, label):

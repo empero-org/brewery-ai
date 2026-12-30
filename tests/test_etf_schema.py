@@ -1,3 +1,5 @@
+import pytest
+
 from brewery_ai.etf.schema import content_text, ensure_record, normalize_record, record_fingerprint, record_kind
 
 
@@ -97,3 +99,17 @@ def test_trailing_user_dropped_and_fingerprint():
     r1 = ensure_record({"id": 1, "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]})
     r2 = ensure_record({"id": 2, "meta": {"x": 1}, "messages": [{"role": "user", "content": "a "}, {"role": "assistant", "content": "b"}]})
     assert record_fingerprint(r1) == record_fingerprint(r2)
+
+
+@pytest.mark.parametrize("label,expected", [(True, True), (False, False), (1, True), (0, False), (1.0, True), (0.0, False)])
+def test_label_accepts_booleans_and_0_1(label, expected):
+    record, issues = normalize_record({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}], "label": label})
+    assert record["label"] is expected
+    assert not issues
+
+
+@pytest.mark.parametrize("label", ["good", "false", -1, 0.5, 2, [], {}])
+def test_unusable_label_is_reported_not_silently_dropped(label):
+    record, issues = normalize_record({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}], "label": label})
+    assert "label" not in record
+    assert [(i.level, i.code) for i in issues] == [("warning", "bad_label")]

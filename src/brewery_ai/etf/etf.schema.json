@@ -121,7 +121,7 @@
         "train_on": {"enum": ["assistant", "last", "all"], "description": "assistant (default): every assistant turn; last: only the final assistant turn; all: every token (CPT-style)."},
         "chosen": {"$ref": "#/$defs/assistant_alternative", "description": "Preference data: the better continuation of messages."},
         "rejected": {"$ref": "#/$defs/assistant_alternative", "description": "Preference data: the worse continuation."},
-        "label": {"type": "boolean", "description": "Unpaired preference label (reserved for KTO-style training)."}
+        "label": {"enum": [true, false, 1, 0], "description": "Unpaired preference label for KTO: true or 1 = desirable, false or 0 = undesirable."}
       }
     },
     "text": {

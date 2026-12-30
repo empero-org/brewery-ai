@@ -2,6 +2,7 @@ family: gemma3
 display_name: Gemma 3
 vendor: Google
 modality: text
+primary_category: text.general
 summary: >-
   Google's Gemma 3 (March 2025), from a tiny 270M model up to 27B. 4B and larger
   can also see images; Brewery fine-tunes the language part and leaves vision

@@ -2,6 +2,7 @@ family: qwen3
 display_name: Qwen3
 vendor: Alibaba Qwen
 modality: text
+primary_category: text.reasoning
 summary: >-
   Dense Qwen3 models (April 2025, plus the 2507 refresh). Strong all-rounders with a
   "hybrid thinking" mode: the same model can answer with or without a <think> block.

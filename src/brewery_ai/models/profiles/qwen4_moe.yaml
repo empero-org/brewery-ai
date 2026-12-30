@@ -1,0 +1,89 @@
+family: qwen4_moe
+display_name: Qwen4 MoE
+vendor: Alibaba Qwen
+modality: text
+primary_category: text.moe
+summary: >-
+  Qwen4-35B-A3B: a sparse mixture-of-experts model (35B parameters, ~3B active, plus
+  n-gram embeddings and MTP) with hybrid linear/full attention and a 1M-token context.
+  Brewery trains the text model with LoRA; the vision tower and MTP head stay frozen.
+license:
+  id: apache-2.0
+  name: Apache License 2.0
+  url: https://www.apache.org/licenses/LICENSE-2.0
+  hub_id: apache-2.0
+requirements:
+  transformers: ">=5.27"
+  packages: ["flash-linear-attention>=0.4.2"]
+loading:
+  auto_class: image_text_to_text
+  attn_implementation: sdpa
+  bf16_required: true
+  tokenizer_subfolder: tokenizer-compat
+chat_format:
+  assistant_header: "<|im_start|>assistant\n"
+  turn_end: ["<|im_end|>"]
+  reasoning: native
+  reasoning_field: reasoning_content
+  tools: native
+  tool_args: dict
+  empty_think: "<think>\n\n</think>\n\n"
+  thinking_flag: enable_thinking
+  document_end: "<|endoftext|>"
+stop_tokens: ["<|im_end|>", "<|endoftext|>"]
+lora_targets:
+  default: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj, gate_proj, up_proj, down_proj]
+  attention: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj]
+sampling:
+  default: {temperature: 0.7, top_p: 0.8, top_k: 20}
+  thinking: {temperature: 1.0, top_p: 0.95, top_k: 20}
+guidelines:
+  lora:
+    rank: {choices: [4, 8, 16, 32, 64], default: 16, recommended: [8, 32]}
+  qlora:
+    allowed: true
+    notes: ["QLoRA is experimental on Qwen4 MoE: bitsandbytes may leave the fused expert tensors in bf16, so the memory saving is partial. Use it when bf16 LoRA does not fit."]
+  full:
+    allowed: false
+    notes: ["Full fine-tuning a 56.8B MoE needs hundreds of GB of GPU memory; use LoRA."]
+notes:
+  - "LoRA trains attention, the Gated DeltaNet projections and the shared expert; the router and the 256 routed experts stay frozen."
+  - "Needs a GPU with at least 121 GB (DGX Spark GB10, H200, B200, RTX PRO 6000 96GB may be tight): all weights are loaded in bf16."
+  - "Brewery trains the text model only; exports are text-only checkpoints without the vision encoder and MTP head."
+variants:
+  - id: Qwen/Qwen4-35B-A3B
+    label: Qwen4 35B-A3B
+    kind: instruct
+    params_b: 56.8
+    active_params_b: 3.0
+    layers: 40
+    linear_attention_layers: 30
+    hidden: 2048
+    intermediate: 512
+    heads: 16
+    kv_heads: 2
+    head_dim: 256
+    vocab: 248320
+    context: 1048576
+    experts: 256
+    experts_per_token: 8
+    expert_intermediate: 512
+    recommended: true
+  - id: Qwen/Qwen4-35B-A3B-FP8
+    label: Qwen4 35B-A3B (FP8)
+    kind: instruct
+    params_b: 56.8
+    active_params_b: 3.0
+    layers: 40
+    linear_attention_layers: 30
+    hidden: 2048
+    intermediate: 512
+    heads: 16
+    kv_heads: 2
+    head_dim: 256
+    vocab: 248320
+    context: 1048576
+    experts: 256
+    experts_per_token: 8
+    expert_intermediate: 512
+    notes: ["FP8 weights (~60 GB) fit 121 GB unified-memory GPUs where the bf16 checkpoint (~114 GB) is tight; a 2-step run peaked at 60.7 GB.", "Mixed precision: experts run on the FP8 path, non-expert modules stay bf16 (inferred from the checkpoint config); needs USE_HUB_KERNELS=YES and a writable TRITON_CACHE_DIR."]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections import Counter
 from typing import Any
@@ -17,9 +18,11 @@ from brewery_ai.agent import tools as _tools  # noqa: F401  (registers all tools
 from brewery_ai.agent.levels import get_level
 from brewery_ai.agent.phases import tools_for_phase
 from brewery_ai.agent.prompts import build_system_prompt, kickoff_message, state_block
+from brewery_ai.agent.tool_nudge import describes_an_action, nudge_message
 from brewery_ai.agent.tools.base import ToolContext, run_tool, specs
-from brewery_ai.backends.base import Backend, BackendError, Message
+from brewery_ai.backends.base import Backend, BackendError, ContextOverflowError, Message
 from brewery_ai.backends.presets import CAPABILITIES
+from brewery_ai.paths import _replace_with_retry
 
 SESSION_FILE = "session.json"
 
@@ -67,9 +70,9 @@ class Agent:
             "usage": dict(self.usage),
             "history": [m.to_dict() for m in self.history],
         }
-        tmp = self.session_path.with_suffix(".tmp")
+        tmp = self.session_path.with_name(self.session_path.name + f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.session_path)
+        _replace_with_retry(tmp, self.session_path)
 
     def archive(self, reason: str) -> None:
         if self.history:
@@ -117,8 +120,26 @@ class Agent:
         else:
             self.send(kickoff_message(self.project.state.level or "hobbyist", resumed=resumed), from_user=False)
 
+    def history_budget(self) -> int:
+        """How many characters of history to keep before compacting.
+
+        The limit that matters is the model's context window in tokens, but the
+        budget is a character count (~4 characters per token). When the backend
+        knows its window (a local server is configured with
+        ``context_budget_tokens``), keep the history well inside it instead of
+        waiting for the server to reject the request.
+        """
+        budget = self.capability.history_budget_chars
+        window = getattr(self.backend, "context_budget_tokens", None)
+        if window:
+            # Leave room for the system prompt and for the model's own reply.
+            system_tokens = len(self.system) // 4
+            room_tokens = max(1_000, int(window) - system_tokens - 1_000)
+            budget = min(budget, room_tokens * 4)
+        return budget
+
     def send(self, text: str, *, from_user: bool = True) -> None:
-        if self.history_chars() > self.capability.history_budget_chars:
+        if self.history_chars() > self.history_budget():
             self.compact()
         parts = [text]
         block = self._state(force=True)
@@ -129,9 +150,32 @@ class Agent:
         self._loop()
 
     def _loop(self) -> None:
+        nudged = False  # one corrective turn per user turn, so a model that ignores it cannot loop
+        compactions = 0  # a few per turn, so a tiny window cannot loop either
         for _ in range(self.capability.max_steps):
+            if self.history_chars() > self.history_budget():
+                # The tool results pile up inside the loop, so the budget has to be
+                # checked here too - not only when the user sends a message.
+                if compactions >= 3:
+                    self.ui.error("this model's context window is too small for the guided session: even a shortened conversation does not fit.")
+                    self.save()
+                    return
+                compactions += 1
+                self.ui.warn("the conversation got too long for this model's context window — summarising it and continuing…")
+                self.compact()
             try:
                 turn = self.backend.chat(self.system, self.history, self.tool_specs(), on_text=self.ui.stream, on_progress=self.ui.progress)
+            except ContextOverflowError as exc:
+                self.ui.end_stream()
+                if compactions >= 3:
+                    self.ui.error(f"{exc}. The conversation was already shortened; this model's context window is too small for the guided session.")
+                    self.save()
+                    return
+                # The history no longer fits: shorten it and try the same turn again.
+                compactions += 1
+                self.ui.warn("the conversation got too long for this model's context window — summarising it and continuing…")
+                self.compact()
+                continue
             except BackendError as exc:
                 self.ui.end_stream()
                 self.ui.error(str(exc))
@@ -154,6 +198,14 @@ class Agent:
             if not calls:
                 if turn.stop_reason == "max_tokens":
                     self.ui.warn("The reply was cut off. Say 'continue' if you want the rest.")
+                elif not nudged and describes_an_action(turn.message.text):
+                    # The model described the action instead of taking it ("I'll check the
+                    # hardware now"), so nothing happened. Ask for the call itself once.
+                    nudged = True
+                    names = [s.name for s in self.tool_specs()]
+                    self.history.append(Message("user", [nudge_message(names)]))
+                    self.save()
+                    continue
                 break
             results: list[Message] = []
             if turn.stop_reason == "max_tokens":
@@ -177,15 +229,20 @@ class Agent:
                 raise
             block = self._state()
             if block:
-                results[-1].parts.append(block)
+                results[-1].parts.append(block)  # one reminder per round, sent as its own message after the results
             self.history.extend(results)
             self.save()
         else:
             self.ui.warn("I paused after many steps in a row — tell me how you'd like to continue.")
         self.save()
 
-    def compact(self) -> None:
-        """Summarise the conversation and start a fresh history from the summary."""
+    def compact(self, *, max_transcript_chars: int = 120_000) -> None:
+        """Summarise the conversation and start a fresh history from the summary.
+
+        ``max_transcript_chars`` bounds the text handed to the summariser: on a
+        small-context server (a local llama.cpp with an 8k window) a 120k-char
+        transcript would not fit and the summary call would fail too.
+        """
         transcript = []
         for m in self.history:
             if m.role == "user":
@@ -197,7 +254,14 @@ class Agent:
                     transcript.append(f"TOOL CALL {c.name}: {json.dumps(c.arguments)[:300]}")
             else:
                 transcript.append(f"TOOL RESULT {m.name}: {(m.parts[0] if m.parts else '')[:400]}")
-        text = "\n".join(transcript)[-120_000:]
+                for extra in m.parts[1:]:  # state reminders appended after the result
+                    transcript.append(("STATE: " + extra)[:400])
+        window = getattr(self.backend, "context_budget_tokens", None)
+        if window:
+            # The summarisation request has to fit the model's window too: ~4 characters
+            # per token, less room for the instruction and the 2k-token answer.
+            max_transcript_chars = min(max_transcript_chars, max(2_000, (int(window) - 3_000) * 4))
+        text = "\n".join(transcript)[-max_transcript_chars:]
         try:
             summary = self.backend.complete(
                 "You summarise a conversation between a user and the Brewery fine-tuning assistant so it can continue seamlessly.",

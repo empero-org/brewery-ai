@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from brewery_ai.etf.io import iter_records
 from brewery_ai.etf.schema import record_fingerprint, record_kind

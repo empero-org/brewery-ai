@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from brewery_ai.agent.tools.base import ToolContext, ToolError, tool
-from brewery_ai.etf.io import iter_records, read_records, write_records
+from brewery_ai.etf.io import append_records, iter_records, read_records, write_records
 from brewery_ai.etf.schema import content_text, normalize_record
-from brewery_ai.hardware.probe import gpu_runtime_error
 from brewery_ai.hardware.estimate import TrainShape, estimate_hours, fitting_gpus
 from brewery_ai.hardware.gpus import PRICES_CHECKED, generic, identify
+from brewery_ai.hardware.probe import gpu_runtime_error
 from brewery_ai.jobs.manager import active_job
 from brewery_ai.models.registry import get_model
 from brewery_ai.train.config import TrainJob, build_job, total_steps, validate_job
@@ -65,7 +65,7 @@ def hf_token_for(model_id: str | None) -> str | None:
     if info is not None and not info.variant.gated:
         source = info.variant.chat_template_from
         try:
-            template_gated = bool(source) and get_model(source).variant.gated
+            template_gated = bool(source) and get_model(source).variant.gated  # type: ignore[arg-type]
         except Exception:
             template_gated = bool(source)
         if not template_gated:
@@ -137,11 +137,12 @@ def propose_training_config(ctx: ToolContext, args: dict[str, Any]) -> Any:
     tok = ts.get("token_stats") or {}
     p95 = tok.get("p90") if objective != "cpt" else None
     if objective == "cpt" and tok.get("mean"):
-        seq = int((args.get("overrides") or {}).get("max_seq_len") or info.guidelines.for_method("lora", "cpt").max_seq_len.default or 2048)
+        seq = int((args.get("overrides") or {}).get("max_seq_len") or getattr(info.guidelines.for_method("lora", "cpt").max_seq_len, "default", None) or 2048)
         num_train = max(1, math.ceil(num_train * tok["mean"] / seq))  # packed blocks
 
     methods = [args["method"]] if args.get("method") else ["lora", "qlora"]
-    job = report = None
+    job: Any = None
+    report: Any = None
     for method in methods:
         if not info.guidelines.for_method(method, objective).allowed:
             continue
@@ -156,11 +157,11 @@ def propose_training_config(ctx: ToolContext, args: dict[str, Any]) -> Any:
     if job is None:
         raise ToolError(f"no allowed training method for {info.id} with objective {objective}")
 
-    shape = TrainShape(method=job.method, objective=objective, seq_len=job.data.max_seq_len or (job.image.resolution if job.image else 1024), lora_rank=job.lora.rank if job.lora else 16, optimizer=job.optim.optimizer)
+    shape = TrainShape(method=job.method, objective=objective, seq_len=job.data.max_seq_len or (job.image.resolution if job.image else 1024), lora_rank=job.lora.rank if job.lora else 16, optimizer=job.optim.optimizer, precision=job.runtime.precision)
     estimate: dict[str, Any] = {}
     steps = total_steps(job)
     if info.modality == "image":
-        work = steps * job.effective_batch
+        work: float = steps * job.effective_batch
     else:
         mean_tokens = tok.get("mean") or (job.data.max_seq_len // 3)
         work = (ts.get("num_train") or num_train) * mean_tokens * job.optim.epochs * (2 if objective == "dpo" else 1)
@@ -280,7 +281,7 @@ def start_training(ctx: ToolContext, args: dict[str, Any]) -> Any:
     if compute.kind == "ssh":
         if not compute.prepared:
             raise ToolError("the server is not prepared yet: run prepare_server")
-        missing = bootstrap.missing_requirements(compute.requirements or [], needed)
+        missing = bootstrap.missing_requirements(getattr(compute, "requirements", None) or [], needed)
         if missing:
             raise ToolError(
                 f"the server was prepared for a different model or recipe and still needs: {', '.join(missing)}. "
@@ -295,12 +296,13 @@ def start_training(ctx: ToolContext, args: dict[str, Any]) -> Any:
         missing = bootstrap.check_local_worker(needed)["missing"]
         if missing:
             raise ToolError(f"training packages missing on this computer: {', '.join(missing)} (install_local_training_packages)")
-    where = "this computer" if compute.kind == "local" else f"{compute.ssh['host']} ({compute.provider or 'SSH server'})"
+    where = "this computer" if compute.kind == "local" else f"{(compute.ssh or {}).get('host')} ({compute.provider or 'SSH server'})"
     lines = [f"Where: {where}", f"Base model: {info.id}"]
     for j in jobs:
         lines.append(f"Stage {j.stage or 1}: {j.objective.upper()} with {j.method} — {total_steps(j)} steps" + (f" (continues {j.init_from.job_id})" if j.init_from else ""))
     if info.license.noncommercial:
         lines.append("Note: the base model's licence is NON-COMMERCIAL.")
+    _remote_code_gate(ctx, info)
     if compute.kind == "ssh":
         lines.append("The rented server keeps billing until you stop/destroy it.")
     ctx.confirm_or_raise(f"Start training {len(jobs)} stage(s)?", details="\n".join(lines))
@@ -318,7 +320,31 @@ def start_training(ctx: ToolContext, args: dict[str, Any]) -> Any:
         s.drafts.pop(j.job_id, None)
     s.phase = "train"
     ctx.project.save()
-    return {"started": [r["job_id"] for r in records], "where": where, "chain": len(records) > 1, "next": "use watch_training to follow progress"}
+    warning = next((r.get("gpu_warning") for r in records if r.get("gpu_warning")), "")
+    out = {"started": [r["job_id"] for r in records], "where": where, "chain": len(records) > 1, "next": "use watch_training to follow progress"}
+    if warning:
+        out["warning"] = warning
+    return out
+
+
+def _remote_code_gate(ctx: ToolContext, info: Any) -> None:
+    """One-time explicit confirmation before launching a remote-code (trust_remote_code) model.
+
+    Loading such a model executes the Python from its repository; the ack persists in the project
+    state like ``synthetic_terms_ack``. The worker CLI stays non-interactive - this gate is where
+    a human is in the loop.
+    """
+    s = ctx.project.state
+    if not info.profile.loading.get("trust_remote_code") or s.trust_remote_code_ack:
+        return
+    ctx.ui.info(
+        f"{info.id} is a remote-code model: training it executes the Python from its Hugging Face "
+        "repository (trust_remote_code). Continue only if you trust the publisher.",
+        title="Before training", style="warning",
+    )
+    ctx.confirm_or_raise(f"Run the code from the {info.id} repository on this machine?")
+    s.trust_remote_code_ack = True
+    ctx.project.save()
 
 
 def _condense(status: dict[str, Any]) -> dict[str, Any]:
@@ -364,7 +390,7 @@ def watch_training(ctx: ToolContext, args: dict[str, Any]) -> Any:
     remote = ctx.project.state.compute.kind == "ssh"
     chain = [j["job_id"] for j in ctx.project.state.jobs if j.get("chain_id") and j.get("chain_id") == (ctx.project.job(jid) or {}).get("chain_id")] or [jid]
 
-    fetched: dict[str, Any] = {}
+    fetched: dict[Any, Any] = {}
 
     def with_previews(cid: str, st: dict[str, Any]) -> dict[str, Any]:
         """Download each new set of preview images so the user can open them while training runs."""
@@ -419,8 +445,33 @@ def open_preview_gallery(ctx: ToolContext, args: dict[str, Any]) -> Any:
 def stop_training(ctx: ToolContext, args: dict[str, Any]) -> Any:
     jid = _active_job_id(ctx, args.get("job_id"))
     ctx.confirm_or_raise(f"Stop training job {jid}? A checkpoint is saved first.")
+
     ctx.jobs.stop(jid)
     return {"stopping": jid}
+
+
+@tool(
+    "retry_preempted",
+    "Resume training job(s) that crashed (e.g. a rented spot instance was reclaimed) from the latest checkpoint, "
+    "up to the retry cap. Without job_id, resumes every crashed job that has a checkpoint. Asks the user first.",
+    {"job_id": {"type": "string"}, "max_retries": {"type": "integer"}},
+)
+def retry_preempted(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    max_retries = int(args.get("max_retries") or 3)
+    if args.get("job_id"):
+        record = ctx.project.job(args["job_id"])
+        if record is None:
+            raise ToolError(f"unknown job {args['job_id']}")
+        targets = [record]
+    else:
+        targets = ctx.jobs.preempted_jobs(max_retries=max_retries)
+        if not targets:
+            return {"retried": {}, "note": "no crashed job with a checkpoint to resume"}
+    names = ", ".join(t['job_id'] for t in targets)
+    ctx.confirm_or_raise(f"Resume {names} from the latest checkpoint?")
+    events: list[str] = []
+    used = {t['job_id']: ctx.jobs.resume_preempted(t['job_id'], max_retries=max_retries, on_event=events.append) for t in targets}
+    return {"retried": {k: v for k, v in used.items() if v}, "events": events, "max_retries": max_retries}
 
 
 def _completed(ctx: ToolContext, job_id: str | None) -> dict[str, Any]:
@@ -495,6 +546,536 @@ def fetch_results(ctx: ToolContext, args: dict[str, Any]) -> Any:
     with ctx.ui.activity("Downloading results"):
         path = ctx.jobs.fetch(record["job_id"], args.get("what") or "final")
     return {"downloaded_to": str(path)}
+
+
+@tool(
+    "run_eval",
+    """Measure a finished model against an eval suite: every prompt is answered on the machine that trained it and
+checked deterministically (JSON format, contains, regex, word bounds, truncation). With a baseline job the summary
+carries a ``gate`` boolean (pass_rate held against the threshold and the baseline). Use it before proposing another
+training stage - the brew loop reads eval_summary.json. Give either ``suite`` (items with prompt/messages and expect
+checks) or a plain ``prompts`` list.""",
+    {
+        "job_id": {"type": "string"},
+        "suite": {"type": "object", "description": "eval suite: {name, defaults?, items:[{prompt|messages, system?, max_new_tokens?, expect?:{format?, contains?, regex?, min_words?, max_words?, allow_truncated?}, reference?}]}"},
+        "suite_name": {"type": "string", "description": "name of a stored eval suite (eval_suites/<name>.yaml) to run instead of an inline suite"},
+        "prompts": {"type": "array", "items": {"type": "string"}, "description": "simple alternative to suite: prompts with no expectations"},
+        "baseline_job_id": {"type": "string", "description": "finished job whose eval_summary.json is the regression baseline"},
+        "threshold": {"type": "number", "description": "minimum pass_rate to pass the gate (default 0.8)"},
+        "tolerance": {"type": "number", "description": "allowed pass_rate drop below the baseline (default 0)"},
+        "max_new_tokens": {"type": "integer"},
+    },
+    ["job_id"],
+)
+def run_eval(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    record = _completed(ctx, args.get("job_id"))
+    if record.get("modality") == "image":
+        raise ToolError("eval suites cover text models only; review image runs with the preview gallery")
+    suite = args.get("suite")
+    if not suite and args.get("suite_name"):
+        from brewery_ai import suites
+
+        try:
+            suite = suites.load_named(ctx.project, args["suite_name"])
+        except (FileNotFoundError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+    if not suite:
+        prompts = [p for p in (args.get("prompts") or []) if str(p).strip()]
+        if not prompts:
+            raise ToolError("give a suite or a list of prompts")
+        suite = {"name": f"{record['job_id']}-adHoc", "items": [{"prompt": p} for p in prompts[:64]]}
+    if not (suite.get("items") or suite.get("prompts")):
+        raise ToolError("the suite has no items")
+    if args.get("max_new_tokens"):
+        suite = dict(suite)
+        suite["defaults"] = {**(suite.get("defaults") or {}), "max_new_tokens": int(args["max_new_tokens"])}
+    with tempfile.TemporaryDirectory() as tmp:
+        sfile = Path(tmp) / "eval_suite.json"
+        sfile.write_text(json.dumps(suite, ensure_ascii=False), encoding="utf-8")
+        ctx.jobs.put_file(record["job_id"], sfile, "eval_suite.json")
+        if args.get("baseline_job_id"):
+            brec = _completed(ctx, args["baseline_job_id"])
+            bpath = Path(ctx.jobs.fetch(brec["job_id"], "eval_summary.json"))
+            ctx.jobs.put_file(record["job_id"], bpath, "baseline_summary.json")
+    cmd = ["eval", "run", ".", "--suite", "eval_suite.json", "--out", "eval.jsonl", "--summary", "eval_summary.json"]
+    if args.get("baseline_job_id"):
+        cmd += ["--baseline", "baseline_summary.json"]
+    if args.get("threshold") is not None:
+        cmd += ["--threshold", str(float(args["threshold"]))]
+    if args.get("tolerance") is not None:
+        cmd += ["--tolerance", str(float(args["tolerance"]))]
+    with ctx.ui.activity("Evaluating the model (generating + checking)"):
+        out = ctx.jobs.run_worker(record["job_id"], cmd, stdin=hf_token_for(record.get("base_model")), timeout=2 * 3600, ok_codes=(0, 2))
+    summary = json.loads(out.strip().splitlines()[-1])
+    ctx.jobs.fetch(record["job_id"], "eval_summary.json")
+    ctx.jobs.fetch(record["job_id"], "eval.jsonl")
+    gate = "passed" if summary.get("gate") else "FAILED"
+    detail = "" if summary.get("gate") else " - " + "; ".join(summary.get("gate_reasons", []))
+    ctx.ui.markdown(f"**Eval gate: {gate}** - pass_rate {summary.get('pass_rate')} ({summary.get('passed')}/{summary.get('n')}){detail}")
+    return summary
+
+
+def _prompt_text(prompt: Any) -> str:
+    """Stringify an eval row's prompt (a plain string or a messages list) for the judge."""
+    if isinstance(prompt, list):
+        users = [content_text(m.get("content")) for m in prompt if isinstance(m, dict) and m.get("role") == "user"]
+        if users:
+            return users[-1]
+        return content_text(prompt[-1].get("content")) if prompt and isinstance(prompt[-1], dict) else ""
+    return str(prompt or "")
+
+
+@tool(
+    "judge_eval",
+    """Score a finished run's eval completions against a rubric with the guiding AI (the same judge behind DPO
+preference pairs). Reads the eval.jsonl written by run_eval, grades every answer 1-5 on the rubric (verdicts are cached,
+so re-runs are free), and merges an ``ai_judge`` section plus a combined ``gate`` into eval_summary.json. Use it to catch
+what deterministic checks miss - tone, helpfulness, safety. Set spot_check to review a sample of the verdicts.""",
+    {
+        "job_id": {"type": "string"},
+        "rubric": {"type": "string", "description": "what 'good' means for this model; defaults to the project goal"},
+        "threshold": {"type": "integer", "description": "minimum mean score (1-5) to pass the AI gate (default 4)"},
+        "max_items": {"type": "integer"},
+        "spot_check": {"type": "boolean", "description": "show a sample of the AI verdicts for the user to confirm"},
+    },
+    ["job_id"],
+)
+def judge_eval(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.data import synth
+
+    record = _completed(ctx, args.get("job_id"))
+    if record.get("modality") == "image":
+        raise ToolError("rubric judging covers text models only")
+    rubric = args.get("rubric") or ctx.project.state.goal or "a helpful, accurate, on-style answer"
+    threshold = int(args.get("threshold") or 4)
+    max_items = int(args.get("max_items") or 64)
+
+    try:
+        eval_path = Path(ctx.jobs.fetch(record["job_id"], "eval.jsonl"))
+        rows = [json.loads(line) for line in eval_path.read_text(encoding="utf-8").splitlines() if line.strip()][:max_items]
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"no eval.jsonl for job {record['job_id']} - run run_eval first ({exc})") from exc
+    if not rows:
+        raise ToolError("eval.jsonl is empty - run run_eval first")
+
+    items = [{"prompt": _prompt_text(r.get("prompt")), "completion": r.get("completion", "")} for r in rows]
+    cache_path = ctx.project.data_dir / "judge_cache.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    with ctx.ui.activity(f"Judging {len(items)} answers against the rubric"):
+        judgments = synth.judge_completions(ctx.backend, items, rubric, cache=cache)
+    cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+
+    scores = [j["score"] for j in judgments]
+    n = len(scores)
+    mean_score = round(sum(scores) / n, 2) if n else 0.0
+    ai_pass_rate = round(sum(1 for s in scores if s >= threshold) / n, 4) if n else 0.0
+    ai_gate = mean_score >= threshold
+
+    if args.get("spot_check") and judgments:
+        sample = random.Random(3).sample(range(n), k=min(4, n))
+        blocks = [f"**Q:** {items[k]['prompt'][:160]}\n\n**A:** {items[k]['completion'][:240]}\n\n**Score:** {judgments[k]['score']}/5 - {judgments[k]['reason']}" for k in sample]
+        ctx.ui.markdown("\n\n---\n\n".join(blocks))
+        if not ctx.ui.confirm(f"Do these {len(sample)} AI verdicts look reasonable?", default=True):
+            ai_gate = False  # the user does not trust the judge, so it cannot pass the gate
+
+    summary_path = Path(ctx.jobs.fetch(record["job_id"], "eval_summary.json"))
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+    det_gate = bool(summary.get("gate", True))
+    summary["ai_judge"] = {
+        "rubric": rubric,
+        "threshold": threshold,
+        "n": n,
+        "mean_score": mean_score,
+        "pass_rate": ai_pass_rate,
+        "gate": ai_gate,
+        "judgments": [{"index": r.get("index"), "score": j["score"], "reason": j["reason"], "cached": j["cached"]} for r, j in zip(rows, judgments, strict=True)],
+    }
+    summary["gate"] = det_gate and ai_gate
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    ctx.jobs.put_file(record["job_id"], summary_path, "eval_summary.json")
+
+    ctx.ui.markdown(f"**AI judge:** mean {mean_score}/5, pass_rate {ai_pass_rate} ({'pass' if ai_gate else 'below'} threshold {threshold}) - combined gate {'passed' if summary['gate'] else 'FAILED'}")
+    return {"ai_judge": summary["ai_judge"], "gate": summary["gate"], "mean_score": mean_score, "ai_pass_rate": ai_pass_rate}
+
+
+@tool(
+    "save_eval_suite",
+    """Save a named eval suite into this project (eval_suites/<name>.yaml) so it can be reused across runs and shared
+as a plain YAML file. A suite is {name?, defaults?, items:[{prompt|messages, system?, max_new_tokens?, expect?:{format?,
+contains?, regex?, min_words?, max_words?, target_words?, allow_truncated?}, reference?}]}. The suite is validated by
+reading it back; run_eval(suite_name=...) then runs it.""",
+    {
+        "name": {"type": "string"},
+        "suite": {"type": "object", "description": "the suite mapping; must contain a non-empty 'items' (or 'prompts') list"},
+    },
+    ["name", "suite"],
+)
+def save_eval_suite(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai import suites
+
+    try:
+        path = suites.save_suite(ctx.project, args["name"], args["suite"])
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    items = args["suite"].get("items") or args["suite"].get("prompts") or []
+    return {"saved": args["name"], "path": str(path), "items": len(items)}
+
+
+@tool(
+    "list_eval_suites",
+    """List the eval suites stored in this project (eval_suites/), with their item counts. Pass one to run_eval as
+suite_name, or to judge_eval after a run_eval.""",
+    {},
+)
+def list_eval_suites(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai import suites
+
+    out = []
+    for name in suites.list_suites(ctx.project):
+        try:
+            out.append({"name": name, "items": len(suites.load_named(ctx.project, name)["items"])})
+        except Exception:
+            out.append({"name": name, "items": None, "note": "unreadable"})
+    return {"suites": out, "dir": str(suites.suites_dir(ctx.project))}
+
+
+@tool(
+    "classify_failures",
+    """Cluster a finished run's eval failures into fixed categories (format, instruction, truncation, repetition,
+length_drift, quality, other) with examples. Reads the eval.jsonl from run_eval (and any ai_judge verdicts from
+judge_eval) and returns a deterministic report. Use it to see *what* is wrong before generating targeted fix-up data —
+the first step of the brew loop.""",
+    {
+        "job_id": {"type": "string"},
+        "repetition_limit": {"type": "number", "description": "repetition rate at or above this counts as a failure (default 0.3)"},
+        "drift_limit": {"type": "number", "description": "length drift at or above this counts as a failure (default 0.5)"},
+        "quality_threshold": {"type": "integer", "description": "AI rubric score below this counts as a quality failure (default 4)"},
+    },
+    ["job_id"],
+)
+def classify_failures(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.train.eval import cluster_failures
+
+    record = _completed(ctx, args.get("job_id"))
+    if record.get("modality") == "image":
+        raise ToolError("failure clustering covers text models only")
+    try:
+        eval_path = Path(ctx.jobs.fetch(record["job_id"], "eval.jsonl"))
+        rows = [json.loads(line) for line in eval_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"no eval.jsonl for job {record['job_id']} - run run_eval first ({exc})") from exc
+    if not rows:
+        raise ToolError("eval.jsonl is empty - run run_eval first")
+
+    judgments = None
+    try:
+        summary_path = Path(ctx.jobs.fetch(record["job_id"], "eval_summary.json"))
+        if summary_path.exists():
+            judgments = (json.loads(summary_path.read_text(encoding="utf-8")).get("ai_judge") or {}).get("judgments")
+    except (OSError, ValueError, RuntimeError):
+        judgments = None  # the AI verdicts only enrich the report; deterministic clusters stand without them
+
+    report = cluster_failures(
+        rows,
+        judgments,
+        repetition_limit=float(args.get("repetition_limit") or 0.3),
+        drift_limit=float(args.get("drift_limit") or 0.5),
+        quality_threshold=int(args.get("quality_threshold") or 4),
+    )
+    if report["categories"]:
+        ctx.ui.markdown("\n".join(f"**{c}** ({d['count']}): " + "; ".join(e["reason"] for e in d["examples"][:2]) for c, d in report["categories"].items()))
+    else:
+        ctx.ui.markdown("No failures detected in this eval run.")
+    return report
+
+
+FIXUP_BRIEFS = {
+    "format": "Answer in strict, parseable JSON only - no prose, no markdown fences. Every response must be a single valid JSON object or array exactly as the request specifies.",
+    "instruction": "Follow every constraint in the request exactly: include any required words or patterns, respect min/max word bounds, and never drop a stated requirement.",
+    "truncation": "Give complete, self-contained answers that finish naturally; never stop mid-sentence or mid-thought.",
+    "repetition": "Vary vocabulary and sentence structure; never loop or repeat the same phrase or clause, and avoid filler.",
+    "length_drift": "Match the requested answer length precisely - neither too terse nor padded with filler.",
+    "quality": "Produce answers that fully meet the rubric below, avoiding the observed flaws.",
+    "other": "Improve overall answer quality, accuracy and helpfulness for these requests.",
+}
+
+FIXUP_AVOID = {
+    "format": "prose around the JSON, markdown code fences, trailing commas, single quotes, unescaped newlines",
+    "instruction": "ignoring a required keyword, missing the pattern, going over or under the word limit",
+    "truncation": "answers that cut off mid-sentence",
+    "repetition": "repeated phrases, looping n-grams, filler",
+    "length_drift": "answers far from the requested length",
+}
+
+
+def _fixup_brief(cat: str, detail: dict[str, Any], goal: str | None) -> str:
+    """A targeted brief for one failure category, seeded with the project goal and the cluster's own reasons."""
+    base = FIXUP_BRIEFS.get(cat, FIXUP_BRIEFS["other"])
+    if goal:
+        base = f"{base}\n\nThe model's overall goal: {goal}"
+    if cat == "quality":
+        reasons = [e.get("reason", "") for e in detail.get("examples", []) if e.get("reason")]
+        if reasons:
+            base += "\n\nObserved flaws to avoid: " + "; ".join(dict.fromkeys(reasons))[:400]
+    return base
+
+
+@tool(
+    "generate_fixup_data",
+    """Turn a finished run's eval failures into targeted synthetic training data. Clusters the failures (as
+classify_failures does), then for each category generates examples whose brief attacks exactly that weakness (format ->
+strict JSON, repetition -> varied phrasing, quality -> the rubric's own flaws). Registers the result as a dataset with a
+manifest linking it back to the eval run, ready to build into a fix-up set and chain as the next stage. Uses your API
+credit (confirms first).""",
+    {
+        "job_id": {"type": "string"},
+        "name": {"type": "string", "description": "dataset name for the fix-up data"},
+        "per_category": {"type": "integer", "description": "examples per failure category (default 8)"},
+        "categories": {"type": "array", "items": {"type": "string"}, "description": "only these categories (default: all found)"},
+        "system_prompt": {"type": "string"},
+        "language": {"type": "string"},
+        "effort": {"type": "string", "enum": ["off", "low", "medium", "high"]},
+        "parallel": {"type": "integer"},
+    },
+    ["job_id", "name"],
+)
+def generate_fixup_data(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.agent.tools.datasets import SYNTH_NOTICE, register_dataset
+    from brewery_ai.data import prepare, synth
+
+    record = _completed(ctx, args.get("job_id"))
+    if record.get("modality") == "image":
+        raise ToolError("fix-up data generation covers text models only")
+    name = prepare.check_name(args["name"])
+    per_category = max(1, min(int(args.get("per_category") or 8), 200))
+
+    report = classify_failures(ctx, {"job_id": record["job_id"]})  # shows the cluster report
+    cats = report.get("categories") or {}
+    if args.get("categories"):
+        want = set(args["categories"])
+        cats = {c: d for c, d in cats.items() if c in want}
+    if not cats:
+        raise ToolError("no failures to fix (the eval gate passed, or the chosen categories are empty)")
+
+    s = ctx.project.state
+    total = per_category * len(cats)
+    if not s.synthetic_terms_ack:
+        ctx.ui.info(SYNTH_NOTICE.format(model=ctx.backend.label), title="Before generating data", style="warning")
+        ctx.confirm_or_raise("Generate synthetic fix-up data with this AI model?")
+        s.synthetic_terms_ack = True
+        ctx.project.save()
+    if total > 50:
+        ctx.confirm_or_raise(f"Generate {total} fix-up examples across {len(cats)} categories? That is about {total // 4 + 2} requests to {ctx.backend.label} (this uses your API credit).")
+
+    path = ctx.project.data_dir / f"{name}.jsonl"
+    existing = len(read_records(path)) if path.exists() else 0
+    saved = {"n": 0}
+
+    def save(batch: list[dict[str, Any]]) -> None:  # every finished batch hits the disk at once
+        append_records(path, batch)
+        saved["n"] += len(batch)
+
+    speed: dict[str, Any] = {"effort": args.get("effort") or "low", "workers": args.get("parallel")}
+    manifest_cats: dict[str, Any] = {}
+    with ctx.ui.activity("Brewing targeted fix-up data") as act:
+        say = getattr(act, "update", lambda m: None)
+        for cat, detail in cats.items():
+            brief = _fixup_brief(cat, detail, s.goal)
+            spec = synth.SynthSpec(brief=brief, count=per_category, system_prompt=args.get("system_prompt"), language=args.get("language"), avoid=FIXUP_AVOID.get(cat))
+            try:
+                new, _rep = synth.generate(ctx.backend, spec, on_progress=say, on_batch=save, **speed)
+            except Exception as exc:  # one category failing must not sink the others
+                manifest_cats[cat] = {"count": 0, "brief": brief[:200], "error": str(exc)[:200]}
+                continue
+            manifest_cats[cat] = {"count": len(new), "brief": brief[:200]}
+    if not saved["n"]:
+        raise ToolError("no usable fix-up examples were produced")
+    register_dataset(ctx, name, path, "trace", existing + saved["n"], {"type": "fixup", "from_job": record["job_id"], "categories": manifest_cats, "model": ctx.backend.label}, synthetic=True)
+    return {"dataset": name, "added": saved["n"], "total": existing + saved["n"], "categories": {c: d["count"] for c, d in manifest_cats.items()}, "next": "build_training_set with this dataset, then propose_training_config(objective='sft', init_from_job=...) to chain the fix-up stage"}
+
+
+@tool(
+    "run_brew_loop",
+    """Run the brew loop: evaluate a finished stage against an eval suite, and while the gate fails, classify the
+failures, generate targeted fix-up data, build a training set from it, and chain a new SFT stage from the current one -
+until the gate passes, a cap is hit, or you decline an iteration. Capped (max_iterations / max_gpu_hours /
+max_synthetic) and resumable: the loop state is saved to .brewery/ after every iteration, so it can be stopped and
+picked up between any two. Each fix-up iteration asks for your confirmation. Uses GPU time and your API credit.""",
+    {
+        "job_id": {"type": "string", "description": "the finished stage to evaluate first (default: the latest completed job)"},
+        "suite_name": {"type": "string", "description": "stored eval suite (eval_suites/<name>.yaml) that judges every stage"},
+        "rubric": {"type": "string", "description": "optional rubric recorded on the loop state (for judge_eval spot-checks)"},
+        "max_iterations": {"type": "integer"},
+        "max_gpu_hours": {"type": "number"},
+        "max_synthetic": {"type": "integer"},
+    },
+    ["suite_name"],
+    levels=("builder", "expert"),
+)
+def run_brew_loop(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai import loop as loopmod
+    from brewery_ai.agent.tools.datasets import build_training_set
+
+    base = args.get("job_id") or next((j["job_id"] for j in reversed(ctx.project.state.jobs) if j.get("state") == "completed"), None)
+    if base is None:
+        raise ToolError("no finished stage to loop from - train one first, or pass job_id")
+    suite = args["suite_name"]
+    caps = {
+        "max_iterations": int(args.get("max_iterations") or loopmod.DEFAULT_CAPS["max_iterations"]),
+        "max_gpu_hours": float(args.get("max_gpu_hours") or loopmod.DEFAULT_CAPS["max_gpu_hours"]),
+        "max_synthetic": int(args.get("max_synthetic") or loopmod.DEFAULT_CAPS["max_synthetic"]),
+    }
+    state = loopmod.get_or_create(ctx.project, base, suite_name=suite, rubric=args.get("rubric"), caps=caps)
+    if state.status != "running":
+        raise ToolError(f"the saved loop for {base} is {state.status}; pass the same job_id to resume it, or start fresh from another stage")
+
+    cur: dict[str, Any] = {"set": None, "hours": 0.0}
+
+    def do_run_eval(job_id, suite_name, baseline):
+        a = {"job_id": job_id, "suite_name": suite_name}
+        if baseline:
+            a["baseline_job_id"] = baseline
+        return run_eval(ctx, a)
+
+    def do_classify(job_id):
+        return classify_failures(ctx, {"job_id": job_id})
+
+    def do_generate_fixup(job_id, dataset, categories):
+        return int(generate_fixup_data(ctx, {"job_id": job_id, "name": dataset, "categories": categories}).get("added") or 0)
+
+    def do_build_set(dataset):
+        build_training_set(ctx, {"name": f"set_{dataset}", "parts": [{"name": dataset}]})
+        cur["set"] = f"set_{dataset}"
+
+    def do_propose(objective, init_from):
+        summary = propose_training_config(ctx, {"objective": objective, "init_from_job": init_from, "training_set": cur["set"]})
+        est = summary.get("estimate") or {}
+        cur["hours"] = float(est.get("hours_high") or est.get("hours_low") or 0.0)
+        return summary["job_id"]
+
+    def do_start(draft):
+        return start_training(ctx, {"job_ids": [draft]})["started"][0]
+
+    def do_watch(job_id):
+        status = watch_training(ctx, {"job_id": job_id})
+        if status.get("state") != "completed":
+            raise ToolError(f"fix-up stage {job_id} ended {status.get('state')}: {status.get('error') or status.get('hint') or 'no detail'}")
+        return status
+
+    def do_approve(iteration):
+        return ctx.ui.confirm(f"Run fix-up iteration {iteration}: classify the failures, generate targeted data, and train a new stage from {state.current_job_id}?", default=True)
+
+    steps = loopmod.LoopSteps(
+        run_eval=do_run_eval,
+        classify=do_classify,
+        generate_fixup=do_generate_fixup,
+        build_set=do_build_set,
+        propose_stage=do_propose,
+        estimate_hours=lambda _draft: cur["hours"],
+        start_stage=do_start,
+        watch=do_watch,
+        approve=do_approve,
+    )
+    with ctx.ui.activity("Running the brew loop"):
+        loopmod.run_loop(ctx.project, state, steps, log=lambda m: ctx.ui.info(m, title="Brew loop"))
+    return {
+        "status": state.status,
+        "iterations": state.iteration,
+        "base_job_id": state.base_job_id,
+        "stage_job_ids": state.stage_job_ids,
+        "gate_history": state.gate_history,
+        "synthetic_examples": state.synthetic_examples,
+        "gpu_hours_used": round(state.gpu_hours_used, 2),
+        "current_job_id": state.current_job_id,
+    }
+
+
+@tool(
+    "propose_next_stage",
+    """Propose the brew loop's next stage from a finished stage's eval, without running it. Reads the eval gate (from
+run_eval's eval_summary.json), clusters the failures (classify_failures); if the gate passed there is nothing to fix,
+otherwise it plans a targeted SFT fix-up stage - generating fix-up data, building a training set from it, and drafting
+the next stage with memory/time/cost estimated up front (propose_training_config). Returns the proposal for the user to
+approve before start_training or run_brew_loop.""",
+    {
+        "job_id": {"type": "string"},
+        "generate_data": {"type": "boolean", "description": "generate the fix-up data and draft the stage now (default true); false returns just the plan"},
+        "per_category": {"type": "integer", "description": "fix-up examples per failure category (default 8)"},
+    },
+    ["job_id"],
+)
+def propose_next_stage(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai import loop as loopmod
+    from brewery_ai.agent.tools.datasets import build_training_set
+
+    record = _completed(ctx, args.get("job_id"))
+    if record.get("modality") == "image":
+        raise ToolError("the brew loop covers text models only")
+    jid = record["job_id"]
+
+    # the gate from the run's eval_summary.json (run_eval must have run)
+    try:
+        ctx.jobs.fetch(jid, "eval_summary.json")  # download for remote jobs; a no-op locally
+    except (OSError, RuntimeError):
+        pass
+    summary_path = Path(record["run_dir"]) / "eval_summary.json"
+    if not summary_path.exists():
+        raise ToolError(f"no eval for {jid} yet - run run_eval first (propose_next_stage reads its gate)")
+    gate = bool(json.loads(summary_path.read_text(encoding="utf-8")).get("gate"))
+
+    categories = list(classify_failures(ctx, {"job_id": jid}).get("categories") or {})
+    plan = loopmod.plan_next_stage(gate_passed=gate, categories=categories)
+    proposal: dict[str, Any] = {"job_id": jid, "gate_passed": gate, "categories": categories, "plan": plan, "draft": None, "estimate": None}
+    if not plan["needs_fixup"] or args.get("generate_data") is False:
+        return proposal
+
+    dataset = f"fixup_{jid}"
+    added = int(generate_fixup_data(ctx, {"job_id": jid, "name": dataset, "categories": categories, "per_category": args.get("per_category") or 8}).get("added") or 0)
+    set_name = f"set_{dataset}"
+    build_training_set(ctx, {"name": set_name, "parts": [{"name": dataset}]})
+    summary = propose_training_config(ctx, {"objective": plan["objective"], "init_from_job": jid, "training_set": set_name})
+    draft = summary.get("job_id")
+    proposal.update({"fixup_examples": added, "draft": draft, "estimate": summary.get("estimate"), "next": f"review the draft, then start_training(job_ids=['{draft}']) or let run_brew_loop chain it"})
+    return proposal
+
+
+@tool(
+    "review_rollouts",
+    """Spot-check the rollouts (prompt -> answer -> reward) a GRPO run logged, to catch reward hacking early. Shows the
+highest-reward answers the verifier produced for confirmation; if those top scores look wrong (gaming the verifier),
+stop the run or fix the verifier. Needs a GRPO job that logs rollouts.jsonl (the runner does).""",
+    {
+        "job_id": {"type": "string"},
+        "sample": {"type": "integer", "description": "how many of the top-reward rollouts to show (default 4)"},
+    },
+    ["job_id"],
+)
+def review_rollouts(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    record = ctx.project.job(args["job_id"])
+    if record is None:
+        raise ToolError(f"no job named {args['job_id']!r}")
+    try:
+        path = Path(ctx.jobs.fetch(record["job_id"], "rollouts.jsonl"))
+    except (OSError, RuntimeError) as exc:
+        raise ToolError(f"could not read rollouts for {record['job_id']}: {exc}") from exc
+    if not path.exists():
+        raise ToolError(f"no rollouts.jsonl for {record['job_id']} - spot-check needs a GRPO run that logs rollouts")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not rows:
+        raise ToolError("the rollout log is empty")
+    k = max(1, min(int(args.get("sample") or 4), len(rows)))
+    top = sorted(rows, key=lambda r: r.get("reward", 0.0), reverse=True)[:k]  # reward hacking shows up at the top
+    ctx.ui.markdown("**Spot-check: highest-reward rollouts** - do these actually deserve the score?")
+    for i, r in enumerate(top):
+        ctx.ui.markdown(f"**{i + 1}. reward {r.get('reward')}**\n\nQ: {str(r.get('prompt', ''))[:200]}\n\nA: {str(r.get('completion', ''))[:300]}")
+    ok = bool(ctx.ui.confirm("Do these top-reward answers look correct (not gaming the verifier)?", default=True))
+    return {
+        "job_id": record["job_id"],
+        "shown": len(top),
+        "rewards": [r.get("reward") for r in top],
+        "looks_ok": ok,
+        "note": None if ok else "the user flagged possible reward hacking - consider stopping the run or fixing the verifier",
+    }
 
 
 # --------------------------------------------------------------------------- #

@@ -20,7 +20,18 @@ from typing import Any
 
 import httpx
 
-from brewery_ai.backends.base import Backend, BackendError, Message, ProgressCallback, TextCallback, ToolCall, ToolSpec, Turn, parse_json_loose
+from brewery_ai.backends.base import (
+    Backend,
+    BackendError,
+    ContextOverflowError,
+    Message,
+    ProgressCallback,
+    TextCallback,
+    ToolCall,
+    ToolSpec,
+    Turn,
+    parse_json_loose,
+)
 
 TOOL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
@@ -28,7 +39,10 @@ TEXT_TOOLS_PROMPT = """
 # Tools
 You can use the tools listed below. To call a tool, reply with one block per call and nothing after it:
 <tool_call>{{"name": "<tool name>", "arguments": {{...}}}}</tool_call>
-You will receive the result in a <tool_result> block. Only call tools listed here.
+Reply with the tool call block as the FIRST thing in your reply, and nothing else in that
+reply - the block alone is the call. Do not write a sentence before it; this overrides the
+general instruction to say a line before using tools. You will receive the result in a
+<tool_result> block. Only call tools listed here.
 
 {tools}
 """
@@ -126,7 +140,7 @@ class OpenAICompatBackend(Backend):
 
     def chat(self, system: str, messages: list[Message], tools: list[ToolSpec], *, on_text: TextCallback | None = None, on_progress: TextCallback | None = None) -> Turn:
         openai = self._openai
-        for attempt in range(3):
+        for _ in range(3):
             req = self._request(system, messages, tools)
             try:
                 return self._run_stream(req, on_text, on_progress)
@@ -138,6 +152,10 @@ class OpenAICompatBackend(Backend):
                 if self.tool_mode == "native" and tools and _no_tool_support(text):
                     self.tool_mode = "text"  # server cannot do function calling: fall back to the text protocol
                     continue
+                if is_context_overflow(text):
+                    raise ContextOverflowError(
+                        f"the request no longer fits the model's context window: {_err(exc)}"
+                    ) from exc
                 raise BackendError(f"the model server rejected the request: {_err(exc)}") from exc
             except openai.AuthenticationError as exc:
                 raise BackendError("the API key was rejected; run `brewery setup` to fix it") from exc
@@ -204,7 +222,7 @@ class OpenAICompatBackend(Backend):
             tool_calls.append(ToolCall(slot["id"] or f"call_{uuid.uuid4().hex[:8]}", slot["name"], args, err))
         if not tool_calls and "<tool_call>" in text:
             tool_calls, text = _calls_from_text(text)
-        raw = None
+        raw: dict[str, Any] | None = None
         if self.tool_mode == "native":
             raw = {"role": "assistant", "content": text or None}
             if tool_calls:
@@ -309,6 +327,23 @@ _NO_TOOLS_RE = re.compile(
 def _no_tool_support(error_text: str) -> bool:
     """Does this 400 say the server cannot do function calling (and not, say, that the prompt is too long)?"""
     return bool(_NO_TOOLS_RE.search(error_text))
+
+#: The request did not fit the model's context window.
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"(exceeds the (available )?context|context[ _](size|length|window)[^.]{0,40}(exceed|too long|longer)"
+    r"|maximum context|too many tokens|reduce the length|prompt is too long|input is too long"
+    r"|string too long|expected a(?:n)? (?:at most|maximum of) \d+ tokens)",
+    re.I,
+)
+
+def is_context_overflow(error_text: str) -> bool:
+    """Does this error say the request was longer than the model's context window?
+
+    Local servers (llama.cpp, Ollama) have a fixed, often small window, and the
+    guided session's system prompt alone is several thousand tokens - so this
+    shows up in normal use once the conversation has grown.
+    """
+    return bool(_CONTEXT_OVERFLOW_RE.search(error_text or ""))
 
 
 class _ToolBlockFilter:

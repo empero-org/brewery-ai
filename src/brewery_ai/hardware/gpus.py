@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-PRICES_CHECKED = "2026-10-04"
+PRICES_CHECKED = "2026-12-14"
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,16 @@ class GPU:
     consumer: bool = False
     notes: str = ""
 
+    @property
+    def fp8(self) -> bool:
+        """Whether the card has fp8 tensor cores (Ada, Hopper, Blackwell, CDNA3)."""
+        return self.arch in ("Ada", "Hopper", "Blackwell", "CDNA3")
+
+    @property
+    def fp4(self) -> bool:
+        """Whether the card has fp4 / NVFP4 tensor cores (Blackwell)."""
+        return self.arch == "Blackwell"
+
     def price(self, provider: str | None = None) -> float | None:
         options = [self.prices[provider]] if provider and provider in self.prices else list(self.prices.values())
         typical = [p[1] for p in options]
@@ -37,11 +47,16 @@ CATALOG: tuple[GPU, ...] = (
     GPU("v100", "NVIDIA V100", 16, 125, False, "Volta", ("v100",), {"vast": (0.10, 0.13)},
         notes="No bf16 and dropped by CUDA 13 (needs cu126 PyTorch wheels)."),
     GPU("rtx3060", "RTX 3060 12GB", 12, 25.5, True, "Ampere", ("3060",), consumer=True),
+    GPU("rtx4060_laptop", "RTX 4060 Laptop", 8, 15, True, "Ada", ("4060 laptop",), consumer=True,
+        notes="8 GB laptop Ada part; the memory wall arrives long before the compute wall."),
     GPU("rtx3090", "RTX 3090", 24, 71, True, "Ampere", ("3090",), {"runpod": (0.22, 0.22), "vast": (0.11, 0.18)}, consumer=True,
         notes="Cheapest 24 GB card to rent."),
     GPU("rtx4090", "RTX 4090", 24, 165, True, "Ada", ("4090",), {"runpod": (0.34, 0.34), "vast": (0.27, 0.42)}, consumer=True,
         notes="Great value for LoRA/QLoRA up to ~14B."),
     GPU("rtx5090", "RTX 5090", 32, 209, True, "Blackwell", ("5090",), {"runpod": (0.69, 0.69), "vast": (0.28, 0.54)}, consumer=True),
+    GPU("rtx5070ti", "RTX 5070 Ti", 16, 88, True, "Blackwell", ("5070 ti",), consumer=True),
+    GPU("rtx5070ti_laptop", "RTX 5070 Ti Laptop", 12, 32, True, "Blackwell", ("5070 ti laptop",), consumer=True,
+        notes="12 GB Blackwell laptop part (~140 W): about a third of the desktop card's dense bf16."),
     GPU("a10g", "NVIDIA A10G", 24, 70, True, "Ampere", ("a10g", "a10 "), {}),
     GPU("l4", "NVIDIA L4", 24, 121, True, "Ada", ("l4",), {"runpod": (0.44, 0.44), "vast": (0.33, 0.33)}),
     GPU("a6000", "RTX A6000", 48, 155, True, "Ampere", ("a6000",), {"runpod": (0.33, 0.33), "vast": (0.36, 0.40)},
@@ -62,6 +77,14 @@ CATALOG: tuple[GPU, ...] = (
     GPU("b200", "B200", 180, 2250, True, "Blackwell", ("b200",), {"runpod": (5.98, 5.98), "vast": (6.25, 7.66)}),
     GPU("mi300x", "AMD MI300X", 192, 1307, True, "CDNA3", ("mi300x",), {},
         notes="ROCm: works with PyTorch, but bitsandbytes/QLoRA support is limited."),
+    GPU("mi325x", "AMD MI325X", 256, 1307, True, "CDNA3", ("mi325x",), {},
+        notes="256 GB HBM3e; fp8 tensor cores, same bf16 rate as the MI300X."),
+    GPU("h20", "H20", 96, 148, True, "Hopper", ("h20",), {"vast": (0.90, 1.20)},
+        notes="Export-controlled Hopper part: lots of HBM3, little compute (bf16 about a seventh of the H100)."),
+    GPU("b300", "B300", 288, 2600, True, "Blackwell", ("b300",), {"runpod": (8.99, 8.99)},
+        notes="Blackwell Ultra (GB300): 288 GB HBM3e and fp4 tensor cores; the biggest single card in the catalog."),
+    GPU("rtx5090_laptop", "RTX 5090 Laptop", 24, 120, True, "Blackwell", ("5090 laptop",), {}, consumer=True,
+        notes="24 GB GDDR7 laptop Blackwell part: about 60% of the desktop 5090 bf16, with fp4 tensor cores."),
 )
 
 BY_KEY = {g.key: g for g in CATALOG}
@@ -84,6 +107,33 @@ def rentable(provider: str | None = None) -> list[GPU]:
     return sorted(gpus, key=lambda g: g.price(provider) or 0)
 
 
-def generic(vram_gb: float, bf16: bool = True, tflops: float | None = None, name: str = "GPU") -> GPU:
-    """Stand-in for an unknown GPU so estimates still work."""
-    return GPU("unknown", name, vram_gb, tflops or (80.0 if bf16 else 30.0), bf16, "unknown", ())
+# Unknown cards are sized from VRAM rather than assumed to be laptops: a flat value is
+# pessimistic for a workstation and optimistic for a 6 GB part. Still conservative - each
+# band sits under the real card of that size - but it no longer mis-sizes a whole class of
+# machine. (vram_gb upper bound, dense bf16 TFLOPS)
+_UNKNOWN_TFLOPS_BANDS: tuple[tuple[float, float], ...] = (
+    (8, 8.0),
+    (12, 18.0),
+    (16, 30.0),
+    (24, 50.0),
+    (40, 80.0),
+    (80, 130.0),
+    (float("inf"), 170.0),
+)
+# Datacenter parts start around 40 GB; below that the consumer MFU branch is the right one.
+_DATACENTER_VRAM_GB = 40.0
+
+
+def generic(vram_gb: float, bf16: bool = True, tflops: float | None = None, name: str = "GPU", consumer: bool | None = None) -> GPU:
+    """Stand-in for an unknown GPU so estimates still work.
+
+    TFLOPS and the consumer/datacenter split are inferred from ``vram_gb``, because an
+    unrecognised card is as likely to be a workstation part as a laptop one. Pass
+    ``tflops`` or ``consumer`` to override when the caller knows better.
+    """
+    if tflops is None:
+        bf16_tflops = next(t for limit, t in _UNKNOWN_TFLOPS_BANDS if vram_gb < limit)
+        tflops = bf16_tflops if bf16 else bf16_tflops / 3
+    if consumer is None:
+        consumer = vram_gb < _DATACENTER_VRAM_GB
+    return GPU("unknown", name, vram_gb, tflops, bf16, "unknown", (), consumer=consumer)

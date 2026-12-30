@@ -5,7 +5,7 @@ Brewery has two halves that share one package (`brewery_ai`) but never import ea
 ```text
 ┌──────────────── control plane (your laptop) ────────────────┐        ┌────────── worker (GPU machine) ──────────┐
 │ ui/        terminal REPL, prompts, live training view        │        │ train/runner.py  CPT / SFT / DPO jobs     │
-│ agent/     loop, system prompt, levels, phases, 41 tools     │  SSH   │ train/image.py   Qwen-Image 2.1 LoRA       │
+│ agent/     loop, system prompt, levels, phases, 60 tools     │  SSH   │ train/image.py   Qwen-Image 2.1 LoRA       │
 │ backends/  Claude (Anthropic SDK), OpenAI-compatible         │ ─────▶ │ train/dpo.py     DPO loss + reference pass │
 │ data/      HF search/inspect/import, images, synthetic data  │  tar   │ train/infer.py   test prompts, candidates  │
 │ jobs/      launch, follow, stop, fetch (local or SSH)        │        │ train/export.py  adapter/merged export,    │

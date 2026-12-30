@@ -20,6 +20,7 @@ HELP = """
 | `/status` | project overview |
 | `/jobs` | training jobs and their state |
 | `/watch` | live view of the running training job |
+| `/loop` | brew-loop progress: iterations, eval scores, data deltas |
 | `/gallery` | web page with the preview images of image-LoRA checkpoints |
 | `/level` | change how technical the conversation is |
 | `/usage` | tokens used by the guiding AI this project |
@@ -151,6 +152,24 @@ def handle_command(text: str, project: Project, agent: Agent, jobs: JobManager, 
         else:
             remote = project.state.compute.kind == "ssh"
             ui.watch(lambda: {"job_id": active["job_id"], **jobs.status(active["job_id"])}, interval=20.0 if remote else 5.0)
+    elif cmd == "loop":
+        from brewery_ai import loop as loopmod
+
+        state = loopmod.LoopState.load(project)
+        if state is None:
+            ui.console.print("No brew loop in this project yet.")
+        else:
+            d = loopmod.loop_dashboard(state)
+            caps, spend = d["caps"], d["spend"]
+            now = f" · now {d['current_job_id']}" if d["current_job_id"] else ""
+            ui.console.print(f"[bold]Brew loop[/] — {d['status']} · iteration {d['iteration']} · base {d['base_job_id']}{now}")
+            ui.console.print(f"spend: {spend['synthetic_examples']}/{caps.get('max_synthetic')} synthetic · {spend['gpu_hours_used']}/{caps.get('max_gpu_hours')} GPU-hours")
+            if d["history"]:
+                rows = [[h["iteration"], h["job_id"], h["gate"], h["pass_rate"], h["synth_added"], h["gpu_hours"], ", ".join(h["categories"]) or "-"] for h in d["history"]]
+                ui.table("Iterations", ["#", "job", "gate", "pass_rate", "+data", "+GPU-h", "categories"], rows)
+            else:
+                ui.console.print("[dim]No iterations recorded yet.[/]")
+
     elif cmd == "level":
         from brewery_ai.ui.setup import choose_level
 

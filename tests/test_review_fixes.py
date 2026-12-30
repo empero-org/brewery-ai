@@ -1,12 +1,13 @@
 """Regression tests for the correctness review (one test per finding where practical)."""
 
 import io
-import os
 import json
+import os
 import types
 from pathlib import Path
 
 import pytest
+from test_tools import make_ctx, run
 
 from brewery_ai.agent.tools.base import run_tool
 from brewery_ai.backends.base import ToolCall
@@ -17,9 +18,6 @@ from brewery_ai.remote.sshutil import SSHParseError, SSHSpec, parse_ssh_command
 from brewery_ai.remote.target import SSHTarget
 from brewery_ai.train.config import build_job, make_job_id
 from brewery_ai.train.status import STOP_FILE, StatusWriter, read_status
-
-from test_tools import make_ctx, run
-
 
 # --- #4 ssh options --------------------------------------------------------
 
@@ -124,6 +122,20 @@ def test_requirements_cover_8bit_optimizers_and_model_changes():
     qwen35 = bootstrap.worker_requirements(get_model("Qwen/Qwen3.5-2B"), "lora")
     assert bootstrap.missing_requirements(prepared, qwen35) == ["flash-linear-attention>=0.4.2"]
     assert bootstrap.missing_requirements(qwen35, qwen35) == []
+
+
+def test_missing_profile_packages_reports_an_uninstalled_requirement(monkeypatch):
+    from brewery_ai.train.config import missing_profile_packages
+
+    class _Profile:
+        requirements = {"packages": ["flash-linear-attention>=0.4.2"]}
+
+    model = types.SimpleNamespace(profile=_Profile())
+    monkeypatch.setattr(bootstrap, "check_local_worker", lambda reqs: {"missing": ["flash-linear-attention"], "install_command": ""})
+    assert missing_profile_packages(model) == ["flash-linear-attention"]
+    monkeypatch.setattr(bootstrap, "check_local_worker", lambda reqs: {"missing": ["torch"], "install_command": ""})
+    assert missing_profile_packages(model) == []
+    assert missing_profile_packages(types.SimpleNamespace(profile=types.SimpleNamespace(requirements={}))) == []
 
 
 def test_local_worker_check_reads_url_requirements(monkeypatch):
@@ -315,6 +327,7 @@ class _SlowWriter:
         import threading
 
         self.lock = threading.Lock()
+        self.rendezvous = None  # when set, a call waits until this many calls are active at once
         self.active = self.peak = 0
 
     def complete(self, system, prompt, *, max_tokens=8000, json_schema=None, images=None, on_progress=None, effort=None):
@@ -325,6 +338,10 @@ class _SlowWriter:
             self.active += 1
             self.peak = max(self.peak, self.active)
         try:
+            if self.rendezvous:
+                deadline = time.monotonic() + 5.0
+                while self.peak < self.rendezvous and time.monotonic() < deadline:
+                    time.sleep(0.002)
             for i in range(3):
                 time.sleep(0.05)
                 if on_progress:
@@ -341,13 +358,14 @@ def test_transform_runs_batches_in_parallel_and_reports_progress():
 
     rows = [{"messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"answer {i}"}]} for i in range(10)]
     backend, said = _SlowWriter(), []
+    backend.rendezvous = 2  # both workers must be inside complete() at once, whatever the scheduler does
     out, report = synth.transform(backend, rows, "shout", on_progress=said.append)
     assert report == {"rewritten": 10, "failed": 0}
     assert [r["messages"][1]["content"] for r in out] == [f"ANSWER {i}" for i in range(10)]  # order kept
     assert [r["messages"][0]["content"] for r in out] == [f"q{i}" for i in range(10)]  # only assistant turns change
     assert backend.peak > 1
     assert any("running" in s and ("written" in s or "thinking" in s) for s in said) and said[-1].startswith("10/10 rewritten ·")
-    assert any(s.startswith(("4/10", "8/10")) and "running" in s for s in said)  # counted while others still run
+    assert any("running" in s and not s.startswith(("0/10", "10/10")) for s in said)  # counted while others still run
     assert all(len(s) < 70 for s in said)
 
 
@@ -458,8 +476,8 @@ class _FakeTransformer:
 def test_previews_render_with_the_model_in_memory(tmp_path):
     import torch
 
-    from brewery_ai.train.image import Previews, preview_prompts
     from brewery_ai.train.config import ImageSettings
+    from brewery_ai.train.image import Previews, preview_prompts
 
     settings = ImageSettings(trigger_word="sks")
     captions = [["sks dog on grass"], ["sks dog on grass"], ["sks dog in snow"], ["sks dog asleep"], ["sks dog running"]]
@@ -486,6 +504,24 @@ def test_previews_render_with_the_model_in_memory(tmp_path):
     assert json.loads((tmp_path / "samples/index.json").read_text())["prompts"] == prompts
 
 
+def test_previews_keep_earlier_sets_across_a_resume(tmp_path):
+    import torch
+
+    from brewery_ai.train.image import Previews
+
+    samples = tmp_path / "samples"
+    samples.mkdir()
+    (samples / "index.json").write_text(json.dumps({"prompts": ["p"], "sets": [{"step": 250, "dir": "samples/step_000250", "count": 1}]}), encoding="utf-8")
+    status = StatusWriter(tmp_path)
+    transformer = _FakeTransformer()
+    _FakeImagePipe.calls = []
+    previews = Previews(_FakeImagePipe, types.SimpleNamespace(id="m"), transformer, {"p": (torch.zeros(2, 4), None)}, ["p"], tmp_path, status,
+                        resolution=512, steps=10, device="cpu", dtype=torch.float32)
+    previews.render(300)
+    sets = json.loads((samples / "index.json").read_text(encoding="utf-8"))["sets"]
+    assert [s["step"] for s in sets] == [250, 300]
+    assert [s["step"] for s in read_status(tmp_path)["samples"]] == [250, 300]
+
 def test_a_failing_preview_turns_previews_off_but_not_training(tmp_path):
     import torch
 
@@ -510,7 +546,7 @@ def test_watching_an_image_job_downloads_and_shows_new_previews(project, fake_ui
     project.state.jobs.append({"job_id": "img1", "run_dir": str(run_dir), "modality": "image", "pid": 0, "target_spec": {"kind": "local"}, "state": "training"})
     project.save()
     out = run(make_ctx(project, fake_ui), "watch_training")
-    assert out["last_sample_step"] == 250 and out["preview_dir"].endswith("samples/step_000250")
+    assert out["last_sample_step"] == 250 and out["preview_dir"].replace(os.sep, "/").endswith("samples/step_000250")  # OS-aware: Windows paths use backslashes
 
     ui = _console_ui()
     st = {"state": "completed", "step": 300, "max_steps": 300, "last_sample_step": 0, "preview_dir": "/x/samples/step_000000"}
@@ -532,7 +568,7 @@ def test_image_lora_can_be_exported_from_a_checkpoint(tmp_path, monkeypatch):
     (tmp_path / "samples/step_000250").mkdir(parents=True)
     (tmp_path / "samples/step_000250/sample_00.png").write_text("png@250")
     (tmp_path / "samples/sample_00.png").write_text("png@final")
-    out = export.export_run(tmp_path, tmp_path / "out", checkpoint=250)
+    export.export_run(tmp_path, tmp_path / "out", checkpoint=250)
     assert (tmp_path / "out/pytorch_lora_weights.safetensors").read_text() == "step250"
     assert (tmp_path / "out/samples/sample_00.png").read_text() == "png@250"
     assert json.loads((tmp_path / "out/brewery.json").read_text())["checkpoint_step"] == 250
@@ -632,7 +668,7 @@ def test_questions_pause_the_spinner(monkeypatch):
 
 
 def test_image_import_keeps_original_files_and_reports_progress(tmp_path, monkeypatch):
-    import datasets
+    datasets = pytest.importorskip("datasets")
     from PIL import Image
 
     from brewery_ai.data import images
@@ -707,7 +743,7 @@ def test_old_config_dir_and_env_vars_are_picked_up(tmp_path, monkeypatch):
 
     monkeypatch.delenv("BREWERY_AI_HOME", raising=False)
     monkeypatch.delenv("HOMEBREW_AI_HOME", raising=False)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA" if os.name == "nt" else "XDG_CONFIG_HOME", str(tmp_path))  # config_dir() base dir is platform-specific
     (tmp_path / "homebrew-ai").mkdir()
     (tmp_path / "homebrew-ai" / "settings.yaml").write_text("x: 1\n")
     assert paths.config_dir() == tmp_path / "brewery-ai" and (tmp_path / "brewery-ai" / "settings.yaml").exists()

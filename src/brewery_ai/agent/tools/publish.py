@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +17,10 @@ from brewery_ai.train.config import TrainJob
 
 def _stage_chain(ctx: ToolContext, job_id: str) -> list[dict[str, Any]]:
     chain = []
+    seen: set[str] = set()
     current = ctx.project.job(job_id)
-    while current is not None:
+    while current is not None and current["job_id"] not in seen:  # a hand-edited cycle must not hang packaging
+        seen.add(current["job_id"])
         chain.append(current)
         prev = current.get("init_from")
         current = ctx.project.job(prev) if prev else None
@@ -118,7 +119,7 @@ def package_model(ctx: ToolContext, args: dict[str, Any]) -> Any:
             samples = None
     elif job.modality == "image":  # only the samples that were actually rendered after training
         samples = (_results(ctx, record) or {}).get("samples") or None
-    langs = sorted({lang for d in ctx.project.state.datasets.values() for src in d.sources for lang in ([src.get("lang")] if src.get("lang") else [])})
+    langs = sorted({str(src["lang"]) for d in ctx.project.state.datasets.values() for src in d.sources if src.get("lang")})
     description = args["description"]
     if checkpoint is not None:
         description += f"\n\nThis LoRA is the checkpoint saved at step {int(checkpoint)} of {job.optim.max_steps or '?'} training steps."
@@ -169,7 +170,8 @@ def upload_to_hf(ctx: ToolContext, args: dict[str, Any]) -> Any:
     if who.get("token_role") == "read":
         raise ToolError("the Hugging Face token is read-only; create a token with write access and run hf_login again")
     repo_id = args.get("repo_id") or (export["repo_id"] if "/" in export["repo_id"] else f"{who['user']}/{export['repo_name']}")
-    info = get_model(TrainJob.load(Path(ctx.project.job(export['job_id'])['run_dir']) / 'job.yaml').base_model)
+    job_rec = ctx.project.job(export['job_id']) or {}
+    info = get_model(TrainJob.load(Path(job_rec['run_dir']) / 'job.yaml').base_model)
     problems = check_repo_name(repo_id, info)
     if problems:
         raise ToolError("; ".join(problems))
@@ -182,7 +184,7 @@ def upload_to_hf(ctx: ToolContext, args: dict[str, Any]) -> Any:
     ctx.confirm_or_raise("Upload this model to Hugging Face?", details="\n".join(details))
     from brewery_ai.data.hub import hf_token
 
-    cmd = ["push", "export", "--repo", repo_id, "--private" if private else "--public", "--card-repo", export["repo_id"]]
+    cmd = ["push", "export", "--repo", repo_id, "--private" if private else "--public", "--yes", "--card-repo", export["repo_id"]]
     with ctx.ui.activity(f"Uploading to {repo_id}"):
         out = ctx.jobs.run_worker(export["job_id"], cmd, stdin=hf_token(), timeout=6 * 3600)
     url = json.loads(out.strip().splitlines()[-1]).get("url", f"https://huggingface.co/{repo_id}")

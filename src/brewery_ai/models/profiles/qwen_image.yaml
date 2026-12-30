@@ -2,6 +2,7 @@ family: qwen_image
 display_name: Qwen-Image
 vendor: Alibaba Qwen
 modality: image
+primary_category: image.generation
 summary: >-
   Qwen-Image 2.1 (September 2026): a 7B single-stream diffusion transformer with a
   Qwen3-VL-8B text encoder. Excellent at rendering text inside images, outputs RGBA.

@@ -23,7 +23,7 @@ def run_shell(ctx: ToolContext, args: dict[str, Any]) -> Any:
     if args["where"] == "remote":
         if compute.kind != "ssh" or not compute.ssh:
             raise ToolError("no server connected")
-        target = SSHTarget(bootstrap_spec(compute.ssh))
+        target: Any = SSHTarget(bootstrap_spec(compute.ssh))
     else:
         target = LocalTarget()
     ctx.confirm_or_raise(f"Run this command on {target.label}?", details=args["command"])

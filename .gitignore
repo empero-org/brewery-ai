@@ -15,3 +15,6 @@ htmlcov/
 
 # local tooling
 /.claude/
+
+# accidental Hugging Face cache materialized inside the checkout
+/home/

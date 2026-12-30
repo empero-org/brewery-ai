@@ -6,6 +6,7 @@ downloaded until the user decides to import a dataset.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -13,17 +14,31 @@ import httpx
 from brewery_ai.about import user_agent
 from brewery_ai.etf.convert import detect_mapping
 
+log = logging.getLogger(__name__)
+
 VIEWER = "https://datasets-server.huggingface.co"
 NSFW_TAG = "not-for-all-audiences"
 
 
 def hf_token() -> str | None:
+    """The stored Hub token, or None when there is none (or the lookup itself failed)."""
     try:
         from huggingface_hub import get_token
 
         return get_token()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - no token is a valid state; a broken lookup is not
+        log.debug("could not read the HF token: %s", exc)
         return None
+
+
+def redact_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Copy of ``headers`` with the bearer token masked, safe to log."""
+    out = dict(headers)
+    auth = out.get("Authorization")
+    if auth:
+        token = auth.split(" ", 1)[-1]
+        out["Authorization"] = f"Bearer {token[:4]}...{token[-4:]}" if len(token) > 8 else "Bearer ***"
+    return out
 
 
 def _headers() -> dict[str, str]:
@@ -71,27 +86,28 @@ def search_datasets(
     infos = api.list_datasets(
         search=query or None,
         filter=filters or None,
-        sort=sort,
+        sort=sort,  # type: ignore[arg-type]
         limit=limit * 3,
         expand=["downloads", "likes", "tags", "gated", "cardData", "lastModified"],
     )
-    rows = []
+    rows: list[dict[str, Any]] = []
     for info in infos:
         tags = list(info.tags or [])
         nsfw = NSFW_TAG in tags
         if safe and nsfw:
             continue
-        card = info.card_data.to_dict() if getattr(info, "card_data", None) is not None and hasattr(info.card_data, "to_dict") else (info.card_data or {})
+        card_data = getattr(info, "card_data", None)
+        card = card_data.to_dict() if card_data is not None and hasattr(card_data, "to_dict") else (card_data or {})
         rows.append(
             {
                 "id": info.id,
                 "downloads": info.downloads,
                 "likes": info.likes,
                 "gated": bool(info.gated),
-                "license": (_tag_values(tags, "license") or [card.get("license")])[0] if (_tag_values(tags, "license") or card.get("license")) else None,
+                "license": next(iter(_tag_values(tags, "license")), None) or card.get("license"),
                 "languages": _tag_values(tags, "language")[:5],
                 "tasks": _tag_values(tags, "task_categories")[:4],
-                "size": (_tag_values(tags, "size_categories") or [None])[0],
+                "size": next(iter(_tag_values(tags, "size_categories")), None),
                 "modalities": _tag_values(tags, "modality"),
                 "pretty_name": card.get("pretty_name"),
                 "not_for_all_audiences": nsfw,
@@ -103,9 +119,17 @@ def search_datasets(
 
 
 def _get(path: str, **params: Any) -> dict[str, Any]:
-    r = httpx.get(f"{VIEWER}/{path}", params=params, headers=_headers(), timeout=30)
+    headers = _headers()
+    log.debug("GET %s%s headers=%s", VIEWER, path, redact_headers(headers))
+    r = httpx.get(f"{VIEWER}/{path}", params=params, headers=headers, timeout=30)
     if r.status_code == 401 or r.status_code == 404:
-        raise PermissionError("the dataset viewer cannot read this dataset (it may be gated, private, or not support previews)")
+        # Say whether a token was even sent: "gated, and you are not logged in" and "your token
+        # is wrong" need different fixes, and the status code alone cannot tell them apart.
+        sent = "a token was sent" if "Authorization" in headers else "no token was sent (run `hf auth login`)"
+        raise PermissionError(
+            "the dataset viewer cannot read this dataset (it may be gated, private, or not support previews); "
+            f"{sent}"
+        )
     r.raise_for_status()
     return r.json()
 
@@ -131,7 +155,7 @@ def inspect_dataset(dataset_id: str, config: str | None = None, split: str | Non
     try:
         meta = HfApi(token=hf_token()).dataset_info(dataset_id)
         tags = list(meta.tags or [])
-        out["license"] = (_tag_values(tags, "license") or [None])[0]
+        out["license"] = next(iter(_tag_values(tags, "license")), None)
         out["gated"] = bool(meta.gated)
         out["not_for_all_audiences"] = NSFW_TAG in tags
         out["languages"] = _tag_values(tags, "language")[:5]

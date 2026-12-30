@@ -2,6 +2,7 @@ family: gemma4
 display_name: Gemma 4
 vendor: Google
 modality: text
+primary_category: text.general
 summary: >-
   Google's Gemma 4 (April 2026): Apache-2.0, native system role, thinking mode and
   tool calling. E2B/E4B are efficient on-device models, 12B/31B dense, 26B-A4B a
@@ -15,7 +16,8 @@ requirements:
   transformers: ">=5.6"
 loading:
   auto_class: causal_lm
-  attn_implementation: sdpa
+  # Gemma 4's audio tower (E2B/E4B) does not support SDPA; eager works for every variant.
+  attn_implementation: eager
   bf16_required: true
 chat_format:
   assistant_header: "<|turn>model\n"

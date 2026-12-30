@@ -8,6 +8,7 @@ always win over stored keys.
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any
 
 import yaml
@@ -76,7 +77,20 @@ def _load_credentials() -> dict[str, Any]:
     path = credentials_path()
     if not path.exists():
         return {}
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        # a corrupt credentials file must not take the whole session down: move it aside so the
+        # warning does not repeat on every call, and keep going
+        where = ""
+        try:
+            os.replace(path, path.with_name(path.name + ".corrupt"))
+            where = " (moved aside to credentials.yaml.corrupt)"
+        except OSError:
+            pass
+        print(f"warning: could not read {path}: {exc}{where}; ignoring it until you run `brewery setup`", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}  # a bare list or scalar is not a credentials file
 
 
 def get_api_key(backend: BackendSettings) -> str | None:

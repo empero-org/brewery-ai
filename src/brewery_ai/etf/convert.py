@@ -15,7 +15,7 @@ import re
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from typing import Any
 
-LAYOUTS = ("messages", "sharegpt", "alpaca", "prompt_completion", "preference", "text")
+LAYOUTS = ("messages", "sharegpt", "alpaca", "prompt_completion", "preference", "text", "chatgpt", "log")
 
 CHAT_COLUMNS = ("messages", "conversations", "conversation", "chat", "dialog", "dialogue", "turns", "conversation_a")
 PAIR_CANDIDATES = (
@@ -76,7 +76,7 @@ class Mapping:
         return {k: v for k, v in asdict(self).items() if k == "layout" or v != defaults.get(k)}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Mapping":
+    def from_dict(cls, data: dict[str, Any]) -> Mapping:
         allowed = set(cls.__dataclass_fields__)
         unknown = set(data) - allowed
         if unknown:
@@ -153,6 +153,16 @@ def detect_mapping(rows: list[dict[str, Any]]) -> tuple[Mapping | None, str]:
 
     system = col(*SYSTEM_COLUMNS)
     tools = col(*TOOLS_COLUMNS)
+    # ChatGPT/OpenAI conversation export: a 'mapping' tree of nodes, not a flat list
+    from brewery_ai.etf import chat_formats
+
+    if chat_formats.is_chatgpt_mapping(row.get("mapping")):
+        return Mapping(layout="chatgpt", messages="mapping"), "ChatGPT export 'mapping' tree (conversation)"
+
+    # role-tagged conversation log (e.g. "User: ..." / "Assistant: ...")
+    _log_col = col(*TEXT_COLUMNS)
+    if _log_col and chat_formats.looks_like_role_log(row[_log_col]):
+        return Mapping(layout="log", text=_log_col), f"role-tagged conversation log in column {_log_col!r}"
 
     # 1. preference pairs (checked first: chosen/rejected often hold whole conversations)
     chosen, rejected = col("chosen"), col("rejected")
@@ -299,6 +309,14 @@ def convert_row(row: dict[str, Any], mapping: Mapping, meta: dict[str, Any] | No
         if mapping.reasoning and row.get(mapping.reasoning):
             assistant["reasoning"] = _stringify(row.get(mapping.reasoning))
         record = {"messages": [{"role": "user", "content": prompt}, assistant]}
+    elif layout == "chatgpt":
+        from brewery_ai.etf import chat_formats
+
+        record = {"messages": chat_formats.flatten_chatgpt(row.get(mapping.messages or "mapping"))}
+    elif layout == "log":
+        from brewery_ai.etf import chat_formats
+
+        record = {"messages": chat_formats.parse_role_log(_stringify(row.get(mapping.text or "text")))}
     else:
         raise ValueError(f"unknown layout {layout!r}")
 

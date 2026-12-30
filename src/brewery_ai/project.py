@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from brewery_ai import __version__
-from brewery_ai.paths import PROJECT_FILE, SESSION_DIR, migrate_project
+from brewery_ai.paths import PROJECT_FILE, SESSION_DIR, _replace_with_retry, migrate_project, project_lock
 
 PHASES = ("welcome", "goal", "compute", "model", "data", "config", "train", "evaluate", "package", "publish", "done")
 
@@ -73,6 +74,7 @@ class ProjectState(BaseModel):
     exports: list[dict[str, Any]] = Field(default_factory=list)
     uploads: list[dict[str, Any]] = Field(default_factory=list)
     synthetic_terms_ack: bool = False
+    trust_remote_code_ack: bool = False  # one-time confirm before launching a remote-code (trust_remote_code) model
 
 
 def slugify(name: str) -> str:
@@ -80,15 +82,96 @@ def slugify(name: str) -> str:
     return slug[:64] or "my-brew"
 
 
+def _read_state_file(root: Path):
+    """The raw state dict on disk, or None when the file is missing/unreadable."""
+    path = Path(root) / PROJECT_FILE
+    if not path.exists():
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# list fields whose entries are keyed by a field; a concurrent append on each side is merged, not lost
+_KEYED_LISTS = {
+    "jobs": "job_id",
+    "exports": "job_id",
+    "uploads": "job_id",
+}
+
+
+def _item_key(field: str, item: Any) -> str:
+    key = _KEYED_LISTS.get(field)
+    if key and isinstance(item, dict):
+        return str(item.get(key, ""))
+    return repr(item)
+
+
+def _merge_list(field: str, base: list[Any], mine: list[Any], disk: list[Any]) -> list[Any]:
+    """Union of two lists changed on both sides, keyed when possible.
+
+    An entry we changed (ours differs from base) wins over the other side's copy; an entry we did
+    not change keeps whatever is on disk, so an update by one process and an append by another
+    both survive.
+    """
+    base_by_key = {_item_key(field, i): i for i in base}
+    out: list[Any] = []
+    seen: set[str] = set()
+    for item in disk:  # keep the other side's order and changes
+        k = _item_key(field, item)
+        if k not in seen:
+            out.append(item)
+            seen.add(k)
+    for item in mine:
+        k = _item_key(field, item)
+        if k not in seen:
+            out.append(item)  # an entry only we added
+            seen.add(k)
+        elif base_by_key.get(k) != item:
+            out = [item if _item_key(field, i) == k else i for i in out]  # we changed it: ours wins
+    return out
+
+def _merge_dict(base: dict[str, Any], mine: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """Key-wise merge of a mapping changed on both sides (ours wins where both changed the same key)."""
+    out = dict(disk)
+    for k, v in mine.items():
+        if k not in base or base.get(k) != v:
+            out[k] = v
+    return out
+
+
+def merge_state(base: dict[str, Any], mine: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """Three-way merge of project state: a field we did not change takes the value on disk,
+    a field we changed keeps ours; when both changed it, lists are unioned by key and
+    mappings merged key-wise. Unknown keys are kept from whichever side has them."""
+    out: dict[str, Any] = {}
+    for k in dict.fromkeys([*disk.keys(), *mine.keys(), *base.keys()]):
+        b, m, d = base.get(k), mine.get(k), disk.get(k)
+        if m == b:
+            out[k] = d
+        elif d == b:
+            out[k] = m
+        elif isinstance(m, list) and isinstance(d, list) and isinstance(b, list):
+            out[k] = _merge_list(k, b, m, d)
+        elif isinstance(m, dict) and isinstance(d, dict) and isinstance(b, dict):
+            out[k] = _merge_dict(b, m, d)
+        else:
+            out[k] = m  # both changed a scalar: ours wins
+    return out
+
+
 class Project:
     def __init__(self, root: Path, state: ProjectState):
         self.root = root
         self.state = state
+        self._base = state.model_dump(mode="json")  # what disk held when we last read/wrote it
 
     # -- persistence ---------------------------------------------------------
 
     @classmethod
-    def create(cls, root: str | Path, name: str | None = None) -> "Project":
+    def create(cls, root, name=None):
         root = Path(root).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         if (root / PROJECT_FILE).exists():
@@ -100,18 +183,40 @@ class Project:
         return project
 
     @classmethod
-    def load(cls, root: str | Path) -> "Project":
+    def load(cls, root):
         root = Path(root).expanduser().resolve()
         migrate_project(root)
-        data = yaml.safe_load((root / PROJECT_FILE).read_text(encoding="utf-8")) or {}
+        with project_lock(root):
+            data = _read_state_file(root) or {}
         return cls(root, ProjectState.model_validate(data))
 
-    def save(self) -> None:
-        path = self.root / PROJECT_FILE
-        tmp = path.with_suffix(".tmp")
-        header = "# Brewery project state. Edited by the Brewery agent; safe to read, careful when editing.\n"
-        tmp.write_text(header + yaml.safe_dump(self.state.model_dump(mode="json"), sort_keys=False, allow_unicode=True), encoding="utf-8")
-        tmp.replace(path)
+    def save(self):
+        """Write the state, merging with whatever another Brewery process wrote meanwhile.
+
+        The lock serialises writers; the three-way merge (base = what we last read, mine = our
+        in-memory state, disk = what is there now) keeps the other side's changes to fields we
+        did not touch, so a REPL and a `brewery watch` on one project no longer lose each other's updates.
+        """
+        with project_lock(self.root):
+            disk = _read_state_file(self.root)
+            if disk is not None and disk != self._base:
+                merged = merge_state(self._base, self.state.model_dump(mode="json"), disk)
+                try:
+                    self._apply(ProjectState.model_validate(merged))
+                except Exception:  # a merge that does not validate: keep our own state, never drop it
+                    pass
+            data = self.state.model_dump(mode="json")
+            path = self.root / PROJECT_FILE
+            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")  # per-process: two sessions must not race on one temp file
+            header = "# Brewery project state. Edited by the Brewery agent; safe to read, careful when editing.\n"
+            tmp.write_text(header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            _replace_with_retry(tmp, path)
+            self._base = data
+
+    def _apply(self, other):
+        """Copy ``other`` into our state object in place (callers hold a reference to it)."""
+        for name in ProjectState.model_fields:
+            setattr(self.state, name, getattr(other, name))
 
     # -- paths ---------------------------------------------------------------
 

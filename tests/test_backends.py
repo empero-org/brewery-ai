@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from brewery_ai.backends.base import Message, ToolCall, parse_json_loose, validate_arguments
 from brewery_ai.backends.openai_backend import OpenAICompatBackend, _calls_from_text, _ToolBlockFilter
 from brewery_ai.backends.presets import capability_for
@@ -19,6 +21,7 @@ def test_parse_json_loose():
 
 
 def test_anthropic_message_rendering_groups_results_and_replays_raw():
+    pytest.importorskip("anthropic")  # the backend's __init__ imports the SDK; skip cleanly when absent
     from brewery_ai.backends.anthropic_backend import AnthropicBackend
 
     b = AnthropicBackend("claude-opus-5-5", api_key="sk-test")

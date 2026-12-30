@@ -19,7 +19,7 @@ text:
     max_grad_norm: {min: 0.1, max: 10.0, default: 1.0}
     effective_batch: {min: 1, max: 1024, default: 16, recommended: [8, 64]}
     max_seq_len: {min: 128, max: 262144, default: 2048, recommended: [512, 8192]}
-    optimizers: [adamw_torch_fused, adamw_torch, adamw_8bit, paged_adamw_8bit, adafactor]
+    optimizers: [adamw_torch_fused, adamw_torch, adamw_8bit, paged_adamw_8bit, adafactor, schedule_free_adamw, lion_32bit, lion_8bit]
     default_optimizer: adamw_torch_fused
     schedulers: [cosine, linear, constant_with_warmup]
     default_scheduler: cosine
@@ -34,7 +34,7 @@ text:
     max_grad_norm: {min: 0.1, max: 10.0, default: 1.0}
     effective_batch: {min: 1, max: 1024, default: 16, recommended: [8, 64]}
     max_seq_len: {min: 128, max: 262144, default: 2048, recommended: [512, 8192]}
-    optimizers: [paged_adamw_8bit, adamw_8bit, adamw_torch_fused, adamw_torch]
+    optimizers: [paged_adamw_8bit, adamw_8bit, adamw_torch_fused, adamw_torch, paged_lion_8bit]
     default_optimizer: paged_adamw_8bit
     schedulers: [cosine, linear, constant_with_warmup]
     default_scheduler: cosine
@@ -48,7 +48,7 @@ text:
     max_grad_norm: {min: 0.1, max: 10.0, default: 1.0}
     effective_batch: {min: 1, max: 1024, default: 32, recommended: [16, 128]}
     max_seq_len: {min: 128, max: 262144, default: 2048, recommended: [512, 8192]}
-    optimizers: [adamw_8bit, adamw_torch_fused, adamw_torch, adafactor]
+    optimizers: [adamw_8bit, adamw_torch_fused, adamw_torch, adafactor, schedule_free_adamw, lion_32bit]
     default_optimizer: adamw_8bit
     schedulers: [cosine, linear, constant_with_warmup]
     default_scheduler: cosine
@@ -98,6 +98,84 @@ text:
         beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
         effective_batch: {default: 32, recommended: [16, 128]}
         warmup_ratio: {default: 0.1}
+    kto:
+      lora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 5.0e-6, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 3]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+        notes:
+          - "KTO needs single answers tagged good/bad (no pairs) and steers away from bad answers as much as toward good ones, so it tolerates imbalanced data. SFT first when starting from a base model."
+      qlora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 5.0e-6, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 3]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+      full:
+        learning_rate: {min: 1.0e-8, max: 2.0e-5, default: 5.0e-7, recommended: [1.0e-7, 5.0e-6]}
+        epochs: {default: 1, recommended: [1, 3]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 32, recommended: [16, 128]}
+        warmup_ratio: {default: 0.1}
+    orpo:
+      lora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+        notes:
+          - "ORPO folds SFT and preference into one reference-free stage (chosen + rejected answers) - good when you have pairs but no room for a reference model."
+      qlora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+      full:
+        learning_rate: {min: 1.0e-8, max: 2.0e-5, default: 5.0e-7, recommended: [1.0e-7, 5.0e-6]}
+        epochs: {default: 1, recommended: [1, 2]}
+        beta: {min: 0.01, max: 1.0, default: 0.1, recommended: [0.05, 0.5]}
+        effective_batch: {default: 32, recommended: [16, 128]}
+        warmup_ratio: {default: 0.1}
+    rm:
+      lora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+        notes:
+          - "A reward model is a scalar head on the base, trained on chosen/rejected pairs (Bradley-Terry) - to score GRPO rollouts or rank candidate answers."
+      qlora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+      full:
+        learning_rate: {min: 1.0e-8, max: 2.0e-5, default: 5.0e-7, recommended: [1.0e-7, 5.0e-6]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 32, recommended: [16, 128]}
+        warmup_ratio: {default: 0.1}
+    grpo:
+      lora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+        notes:
+          - "GRPO samples several rollouts per prompt, scores them with a verifier or reward model, and updates toward the group-relative advantage. Set rollouts (group size) and a verifier in the recipe."
+      qlora:
+        learning_rate: {min: 1.0e-7, max: 1.0e-4, default: 1.0e-5, recommended: [1.0e-6, 5.0e-5]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 16, recommended: [8, 64]}
+        warmup_ratio: {default: 0.1}
+      full:
+        learning_rate: {min: 1.0e-8, max: 2.0e-5, default: 5.0e-7, recommended: [1.0e-7, 5.0e-6]}
+        epochs: {default: 1, recommended: [1, 2]}
+        effective_batch: {default: 32, recommended: [16, 128]}
+        warmup_ratio: {default: 0.1}
 
 image:
   lora:
@@ -136,3 +214,20 @@ image:
     allowed: false
     notes:
       - "Full fine-tuning of image models is not supported in this version; use LoRA."
+
+embedding:
+  lora:
+    learning_rate: {min: 1.0e-6, max: 1.0e-3, default: 2.0e-4, recommended: [5.0e-5, 3.0e-4]}
+    epochs: {min: 0.1, max: 10, default: 1, recommended: [1, 3]}
+    effective_batch: {min: 1, max: 1024, default: 32, recommended: [16, 128]}
+    max_seq_len: {min: 32, max: 32768, default: 512, recommended: [128, 1024]}
+    notes:
+      - "Embedding fine-tuning is contrastive (InfoNCE / MultipleNegativesRanking) on (anchor, positive, negative) ETF triplets; in-batch negatives are the default."
+  qlora:
+    allowed: false
+    notes:
+      - "QLoRA for embedding encoders is not wired up yet; use LoRA."
+  full:
+    allowed: false
+    notes:
+      - "Full fine-tuning of embedding encoders is not wired up yet; use LoRA."

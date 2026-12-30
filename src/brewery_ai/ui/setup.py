@@ -7,6 +7,7 @@ from pathlib import Path
 from brewery_ai.agent.levels import LEVELS
 from brewery_ai.backends.base import BackendError
 from brewery_ai.backends.presets import PRESETS, capability_for, make_backend
+from brewery_ai.paths import LOCK_FILE
 from brewery_ai.project import Project, slugify
 from brewery_ai.settings import BackendSettings, Settings, get_api_key, save_settings, store_api_key
 from brewery_ai.ui.console import ConsoleUI
@@ -63,7 +64,7 @@ def setup_backend(ui: ConsoleUI, settings: Settings) -> Settings:
         except BackendError as exc:
             ui.error(f"The connection test failed: {exc}")
             if not ui.confirm("Save these settings anyway?", default=False):
-                raise SystemExit(1)
+                raise SystemExit(1) from None
             reply = ""
     if reply:
         ui.console.print(f"[ok]✓ connected to {cfg.model}[/]")
@@ -74,6 +75,11 @@ def setup_backend(ui: ConsoleUI, settings: Settings) -> Settings:
 
 def choose_level(ui: ConsoleUI, current: str | None = None) -> str:
     options = [{"label": lv.title, "description": lv.blurb} for lv in LEVELS.values()]
+    # Mark the level the user is on, so re-choosing does not look like a fresh question.
+    if current in LEVELS:
+        for option in options:
+            if option["label"] == LEVELS[current].title:
+                option["description"] = f"{option['description']} (your current level)"
     label = ui.choose("How familiar are you with training AI models? (Brewery adjusts how it talks to you)", options, allow_other=False)
     return next(lv.key for lv in LEVELS.values() if lv.title == label)
 
@@ -82,7 +88,8 @@ def create_project(ui: ConsoleUI, base_dir: Path, name: str | None = None) -> Pr
     if not name:
         name = ui.text("What should we call your project? (a short name, e.g. pirate-bot)", default="my-first-brew")
     folder = base_dir / slugify(name)
-    if folder.exists() and any(folder.iterdir()) and not (folder / "brewery.yaml").exists():
+    leftovers = [f for f in folder.iterdir() if f.name != LOCK_FILE] if folder.exists() else []  # a lock file alone is not a project
+    if leftovers and not (folder / "brewery.yaml").exists():
         raise SystemExit(f"{folder} already exists and is not a Brewery project; pick another name.")
     project = Project.create(folder, name)
     ui.console.print(f"[ok]✓ project folder:[/] {folder}")

@@ -19,9 +19,10 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from brewery_ai.backends.base import Backend, BackendError, parse_json_loose
 from brewery_ai.etf.schema import normalize_record, record_fingerprint
@@ -433,14 +434,14 @@ def transform(
             state["failures"] += 1
         else:
             examples = data.get("examples") if isinstance(data, dict) else None
-            for original, new in zip(batches[n], examples or []):
+            for original, new in zip(batches[n], examples or [], strict=False):
                 new_msgs = new.get("messages") if isinstance(new, dict) else None
                 old_msgs = [m for m in original["messages"] if m["role"] != "system"]
                 if not new_msgs or len(new_msgs) != len(old_msgs):
                     state["failures"] += 1
                     continue
                 merged = [m for m in original["messages"] if m["role"] == "system"]
-                for old, nm in zip(old_msgs, new_msgs):
+                for old, nm in zip(old_msgs, new_msgs, strict=True):
                     m = dict(old)
                     if old["role"] in rewrite and isinstance(nm, dict):
                         m["content"] = nm.get("content", old.get("content", ""))
@@ -549,6 +550,57 @@ def judge_pair(backend: Backend, prompt: str, a: str, b: str, rubric: str) -> di
     if not isinstance(data, dict) or data.get("winner") not in ("A", "B", "tie", "both_bad"):
         raise BackendError("the judge returned an unexpected answer")
     return data
+
+
+SCORE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["score", "reason"],
+    "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 5}, "reason": {"type": "string"}},
+}
+
+
+def judge_single(backend: Backend, prompt: str, completion: str, rubric: str) -> dict[str, Any]:
+    """Grade one answer against the rubric (1-5) with the guiding LLM - the single-answer sibling of judge_pair."""
+    system = "You grade answers from a model being fine-tuned against the user's rubric. Be strict and consistent. Return JSON only."
+    text = f"Rubric (what the user wants): {rubric}\n\nPrompt:\n{prompt}\n\nAnswer:\n{completion}\n\nReturn {{\"score\": 1-5, \"reason\": short}}."
+    data = _ask_json(backend, system, text, SCORE_SCHEMA, max_tokens=1500)
+    score = data.get("score") if isinstance(data, dict) else None
+    if not isinstance(score, int) or isinstance(score, bool) or not 1 <= score <= 5:
+        raise BackendError("the judge returned an unexpected score")
+    return {"score": score, "reason": str(data.get("reason", ""))}
+
+
+def judge_cache_key(backend_label: str, rubric: str, prompt: str, completion: str) -> str:
+    """Stable cache key for a verdict, so re-running judge_eval over the same answers costs nothing."""
+    import hashlib
+
+    raw = json.dumps([backend_label, rubric, prompt, completion], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def judge_completions(backend: Backend, items: list[dict[str, Any]], rubric: str, *, cache: dict[str, Any] | None = None, on_progress: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
+    """Score each ``{prompt, completion}`` against the rubric, reusing cached verdicts.
+
+    ``cache`` (when given) is a mutable dict keyed by :func:`judge_cache_key`; a hit skips the
+    backend call. Returns ``{score, reason, cached}`` per item, in order.
+    """
+    say = on_progress or (lambda _m: None)
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        prompt = str(item.get("prompt") or "")
+        completion = str(item.get("completion") or "")
+        key = judge_cache_key(backend.label, rubric, prompt, completion)
+        if cache is not None and key in cache:
+            hit = cache[key]
+            out.append({"score": hit["score"], "reason": hit.get("reason", ""), "cached": True})
+            continue
+        say(f"judging {i + 1}/{len(items)}")
+        res = judge_single(backend, prompt, completion, rubric)
+        if cache is not None:
+            cache[key] = {"score": res["score"], "reason": res["reason"]}
+        out.append({**res, "cached": False})
+    return out
 
 
 def caption_image(backend: Backend, image_bytes: bytes, media_type: str, *, trigger_word: str | None, style: str) -> str:

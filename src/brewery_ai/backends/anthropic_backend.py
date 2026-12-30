@@ -23,7 +23,17 @@ from typing import Any
 
 import httpx
 
-from brewery_ai.backends.base import Backend, BackendError, Message, ProgressCallback, TextCallback, ToolCall, ToolSpec, Turn
+from brewery_ai.backends.base import (
+    Backend,
+    BackendError,
+    ContextOverflowError,
+    Message,
+    ProgressCallback,
+    TextCallback,
+    ToolCall,
+    ToolSpec,
+    Turn,
+)
 
 BETA_UPDATES = "thinking-display-updates-2026-08-18"
 BETA_BINDING = "thinking-binding-controls-2026-08-01"
@@ -174,6 +184,7 @@ class AnthropicBackend(Backend):
     # -- calls ---------------------------------------------------------------
 
     def _stream(self, params: dict[str, Any], betas: list[str], on_text: TextCallback | None, on_progress: TextCallback | None):
+        ctx: Any
         if betas:
             ctx = self.client.beta.messages.stream(betas=betas, **params)
         else:
@@ -183,7 +194,7 @@ class AnthropicBackend(Backend):
             for event in stream:
                 etype = getattr(event, "type", "")
                 if etype == "text" and on_text:
-                    on_text(event.text)
+                    on_text(getattr(event, "text", "") or "")
                 elif etype == "thinking" and on_progress:
                     # with display="updates" these are Claude's short progress notes, meant for the user
                     on_progress(getattr(event, "thinking", "") or "")
@@ -204,6 +215,12 @@ class AnthropicBackend(Backend):
                 if degrade_retries < 4 and self._degrade(str(exc)):
                     degrade_retries += 1
                     continue
+                from brewery_ai.backends.openai_backend import is_context_overflow
+
+                if is_context_overflow(str(exc)):
+                    raise ContextOverflowError(
+                        f"the request no longer fits the model's context window: {_err(exc)}"
+                    ) from exc
                 raise BackendError(f"Claude rejected the request: {_err(exc)}") from exc
             except anthropic.AuthenticationError as exc:
                 raise BackendError("the Anthropic API key was rejected; run `brewery setup` to fix it") from exc
@@ -225,7 +242,7 @@ class AnthropicBackend(Backend):
                 # tool input JSON the SDK could not parse at all (eager streaming): re-issue the turn
                 json_retries += 1
                 if json_retries > 2:
-                    raise BackendError("Claude produced unreadable tool input three times in a row")
+                    raise BackendError("Claude produced unreadable tool input three times in a row") from None
                 continue
         return self._to_turn(final)
 
@@ -287,7 +304,7 @@ class AnthropicBackend(Backend):
                     for event in stream:
                         etype = getattr(event, "type", "")
                         if etype == "text" and on_progress:
-                            written += len(event.text or "")
+                            written += len(getattr(event, "text", "") or "")
                             on_progress("writing", written)
                         elif etype == "thinking" and on_progress:
                             thought += len(getattr(event, "thinking", "") or "")
@@ -309,7 +326,7 @@ class AnthropicBackend(Backend):
                 raise BackendError(f"the connection to the Anthropic API broke off: {exc}") from exc
         if final.stop_reason == "refusal":
             raise BackendError("the request was declined by Claude's safety filters")
-        return "".join(b.text for b in final.content if getattr(b, "type", "") == "text")
+        return "".join(getattr(b, "text", "") or "" for b in final.content if getattr(b, "type", "") == "text")
 
 
 def _served_content(content: list[Any]) -> list[Any]:

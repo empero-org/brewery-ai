@@ -13,8 +13,9 @@ import json
 import random
 import re
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 from brewery_ai.data.hub import hf_token
 from brewery_ai.etf.convert import Mapping, convert_row, detect_mapping

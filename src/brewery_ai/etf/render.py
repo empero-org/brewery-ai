@@ -19,8 +19,9 @@ previews and token statistics). It imports nothing heavy at module level.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 from brewery_ai.etf.schema import content_text, media_parts
 
@@ -58,7 +59,7 @@ class ChatFormat:
     document_bos: bool = False  # make sure text records start with BOS
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ChatFormat":
+    def from_dict(cls, data: dict[str, Any]) -> ChatFormat:
         data = dict(data)
         turn_end = data.pop("turn_end")
         if isinstance(turn_end, str):
@@ -387,7 +388,7 @@ class Renderer:
                     ]
 
         spans: list[tuple[int, int]] = []
-        for (start, end), (trainable, had_reasoning, _current) in zip(turns, groups):
+        for (start, end), (trainable, had_reasoning, _current) in zip(turns, groups, strict=True):
             if not trainable:
                 continue
             for empty in (inject, fmt.empty_think):

@@ -1,0 +1,58 @@
+family: qwen_image_edit
+display_name: Qwen-Image-Edit
+vendor: Alibaba Qwen
+modality: image
+primary_category: image.editing
+summary: >-
+  Qwen-Image-Edit (August 2025): the instruction-editing sibling of Qwen-Image, a 20B
+  single-stream diffusion transformer with a Qwen2.5-VL text encoder. Brewery trains LoRA
+  adapters on ETF image_edit pairs (source image + instruction -> target image); the DiT
+  sees [target | source] tokens and only the target block is scored.
+license:
+  id: apache-2.0
+  name: Apache License 2.0
+  url: https://huggingface.co/Qwen/Qwen-Image-Edit/blob/main/LICENSE
+  hub_id: apache-2.0
+  attribution: Built with Qwen
+  notice: "Built with Qwen. Qwen-Image-Edit is licensed under the Apache License 2.0."
+  copy_files: [LICENSE]
+  noncommercial: false
+requirements:
+  transformers: ">=4.51"
+  packages:
+    - "diffusers>=0.35"
+    - "pillow>=10"
+    - "bitsandbytes>=0.46.1"
+loading:
+  bf16_required: true
+pipeline:
+  kind: qwen_image_edit
+  pipeline_class: QwenImageEditPipeline
+  vae_class: AutoencoderKLQwenImage
+  inference_steps: 40
+lora_targets:
+  default: [to_q, to_k, to_v, to_out.0]
+  full_block: [to_q, to_k, to_v, to_out.0, img_mlp.net.0.proj, img_mlp.net.2, txt_mlp.net.0.proj, txt_mlp.net.2]
+guidelines:
+  lora:
+    learning_rate: {min: 1.0e-6, max: 3.0e-4, default: 1.0e-4, recommended: [5.0e-5, 1.5e-4]}
+    max_steps: {min: 50, max: 10000, default: 1000, recommended: [300, 2500]}
+    resolution: {choices: [512, 768, 1024], default: 1024}
+  qlora:
+    learning_rate: {min: 1.0e-6, max: 3.0e-4, default: 1.0e-4, recommended: [5.0e-5, 1.5e-4]}
+    max_steps: {min: 50, max: 10000, default: 1000, recommended: [300, 2500]}
+    resolution: {choices: [512, 768, 1024], default: 1024}
+notes:
+  - "Train on ETF image_edit records: {\"source_image\": \"before.png\", \"instruction\": \"make it snowy\", \"target_image\": \"after.png\"}. The instruction becomes the caption."
+  - "Needs an NVIDIA GPU with bf16 and 24 GB+ (QLoRA or 512px on smaller cards). The 20B transformer is ~41 GB in bf16."
+  - "Verified on real weights on a DGX Spark GB10 (121 GB unified memory): see docs/hardware-capabilities.md."
+variants:
+  - id: Qwen/Qwen-Image-Edit
+    label: Qwen-Image-Edit
+    kind: image
+    params_b: 20.4
+    text_encoder_params_b: 8.3
+    vae_params_b: 0.13
+    layers: 60
+    hidden: 3072
+    recommended: true

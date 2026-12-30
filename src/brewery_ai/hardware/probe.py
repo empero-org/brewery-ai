@@ -30,37 +30,82 @@ def _run(cmd, timeout=15):
     return out.stdout
 
 
+def _which_any(*names):
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+        if os.name == "nt" and not name.lower().endswith(".exe"):
+            found = shutil.which(name + ".exe")
+            if found:
+                return found
+    return None
+
+
+def _nvidia_smi():
+    exe = _which_any("nvidia-smi")
+    if exe:
+        return exe
+    for cand in (
+        os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "nvidia-smi.exe"),
+        os.path.join(os.environ.get("ProgramFiles", "C:/Program Files"), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _mem_gb(value: str) -> float | None:
+    "nvidia-smi memory field in GB, or None when it is not a number ([N/A] on unified memory)."
+    try:
+        return float(value) / 1024.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _torch_total_gb() -> float | None:
+    "Device memory reported by torch, for GPUs nvidia-smi cannot size (GB10 and other unified-memory parts)."
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / 1024.0 ** 3
+    except Exception:  # noqa: BLE001 - probing must never fail
+        return None
+    return None
+
+
 def nvidia_gpus():
     gpus = []
-    if not shutil.which("nvidia-smi"):
+    exe = _nvidia_smi()
+    if not exe:
         return gpus, None
     fields = "index,name,memory.total,memory.used,driver_version,compute_cap"
-    out = _run(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+    out = _run([exe, f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
     has_cc = out is not None
     if out is None:
-        out = _run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
+        out = _run([exe, "--query-gpu=index,name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
     for line in (out or "").splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 5:
             continue
-        try:
-            total = float(parts[2]) / 1024.0
-            used = float(parts[3]) / 1024.0
-        except ValueError:
-            continue
+        reported = _mem_gb(parts[2])  # [N/A] on unified-memory GPUs: fall back to torch, keep the GPU
+        total = reported if reported is not None else _torch_total_gb()
+        used = _mem_gb(parts[3]) or 0.0
         gpus.append(
             {
                 "index": int(parts[0]) if parts[0].isdigit() else len(gpus),
                 "vendor": "nvidia",
                 "name": parts[1],
-                "vram_gb": round(total, 1),
-                "vram_free_gb": round(max(total - used, 0.0), 1),
+                "vram_gb": round(total, 1) if total is not None else None,
+                "vram_free_gb": round(max(total - used, 0.0), 1) if total is not None else None,
+                "unified_memory": reported is None,
                 "driver": parts[4],
                 "compute_capability": parts[5] if has_cc and len(parts) > 5 else None,
             }
         )
     cuda = None
-    header = _run(["nvidia-smi"])
+    header = _run([exe])
     if header:
         m = re.search(r"CUDA Version:\s*([0-9.]+)", header)
         if m:
@@ -253,6 +298,52 @@ def find_torch_python():
         if out.returncode == 0:
             return exe
     return None
+
+
+THROTTLE_BITS = {
+    0x1: "idle",
+    0x2: "application clocks",
+    0x4: "power cap",
+    0x8: "hardware slowdown",
+    0x10: "hardware thermal",
+    0x20: "software thermal",
+    0x40: "hardware power brake",
+}
+
+
+def parse_power_csv(text):
+    """Parse `nvidia-smi --query-gpu=index,temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active`."""
+    rows = []
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 5:
+            continue
+        try:
+            throttle = int(parts[4], 16) if parts[4].lower().startswith("0x") else int(parts[4])
+        except ValueError:
+            throttle = 0
+        rows.append(
+            {
+                "index": parts[0],
+                "temp_c": parts[1],
+                "power_draw_w": parts[2],
+                "power_limit_w": parts[3],
+                "throttle": throttle,
+                "throttle_names": [name for bit, name in THROTTLE_BITS.items() if throttle & bit],
+            }
+        )
+    return rows
+
+
+def gpu_power_state():
+    """Current power/thermal state per GPU (empty list when nvidia-smi is missing)."""
+    exe = _nvidia_smi()
+    if not exe:
+        return []
+    out = _run(
+        [exe, "--query-gpu=index,temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active", "--format=csv,noheader,nounits"]
+    )
+    return parse_power_csv(out)
 
 
 def probe(with_torch=False, path="."):

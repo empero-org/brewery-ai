@@ -1,9 +1,10 @@
 """SSHTarget end-to-end against a fake ``ssh`` that runs commands locally (no server needed)."""
 
+import io
 import os
 import stat
 import sys
-from pathlib import Path
+import tarfile
 
 import pytest
 
@@ -33,6 +34,12 @@ sys.exit(subprocess.call(["bash", "-c", cmd]))
 
 @pytest.fixture
 def fake_ssh(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        # the fixture drops a Unix shebang script named `ssh` on PATH and shells commands through
+        # `bash -c`; Windows neither executes it nor has bash, so the real OpenSSH runs and hits a
+        # local ssh_config. SSHTarget itself is cross-platform (it ssh's to a Linux remote) - only
+        # this end-to-end fake-ssh harness is Unix-only, so skip it rather than fail confusingly.
+        pytest.skip("fake-ssh harness is Unix-only (shebang script + bash); SSHTarget works cross-platform")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     exe = bindir / "ssh"
@@ -76,3 +83,95 @@ def test_errors_carry_the_remote_reason(fake_ssh, tmp_path):
     blocker.write_text("x")
     with pytest.raises(RuntimeError, match="upload to .* failed"):
         fake_ssh.put(blocker, f"{blocker}/inside/target")  # parent is a file: mkdir fails remotely
+
+
+@pytest.mark.parametrize("remote", ["", "/", ".", "..", "../escape", "safe/../../escape", "safe//bad", "~/"])
+def test_unsafe_remote_paths_are_rejected(fake_ssh, tmp_path, remote):
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    with pytest.raises(ValueError):
+        fake_ssh.put(source, remote)
+    with pytest.raises(ValueError):
+        fake_ssh.get(remote, tmp_path / "destination")
+
+
+@pytest.mark.parametrize("kind", ["traversal", "symlink"])
+def test_malicious_archives_cannot_replace_local_files(fake_ssh, tmp_path, monkeypatch, kind):
+    archive = tmp_path / f"malicious-{kind}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        if kind == "traversal":
+            data = b"new"
+            info = tarfile.TarInfo("pkg/new.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+            evil = tarfile.TarInfo("../escape")
+            evil.size = 1
+            tf.addfile(evil, io.BytesIO(b"x"))
+        else:
+            link = tarfile.TarInfo("pkg/link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../escape"
+            tf.addfile(link)
+    emitter = tmp_path / "emit_archive.py"
+    emitter.write_text(f"import pathlib, sys\nsys.stdout.buffer.write(pathlib.Path({str(archive)!r}).read_bytes())\n")
+    monkeypatch.setattr(fake_ssh, "_base", lambda: [sys.executable, str(emitter)])
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "keep.txt").write_text("keep")
+    with pytest.raises(RuntimeError, match="download of .* failed"):
+        fake_ssh.get("remote/pkg", local)
+    assert (local / "keep.txt").read_text() == "keep"
+    assert not (local / "new.txt").exists()
+    assert not (tmp_path / "escape").exists()
+    assert not any(p.name.startswith(".incoming-") for p in tmp_path.iterdir())
+
+
+def test_directory_download_replaces_instead_of_merging(fake_ssh, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "new.txt").write_text("new")
+    remote = tmp_path / "remote" / "pkg"
+    fake_ssh.put(source, str(remote))
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "stale.txt").write_text("stale")
+    fake_ssh.get(str(remote), local)
+    assert (local / "new.txt").read_text() == "new"
+    assert not (local / "stale.txt").exists()
+
+
+def test_stream_timeout_kills_the_process(fake_ssh, monkeypatch):
+    monkeypatch.setattr(
+        fake_ssh, "_base", lambda: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    lines = []
+    with pytest.raises(TimeoutError, match="timed out"):
+        fake_ssh.stream("ignored", lines.append, timeout=0.05)
+    assert lines == []
+
+
+def test_stream_still_forwards_lines(fake_ssh):
+    lines = []
+    assert fake_ssh.stream("printf 'one\\ntwo\\n'", lines.append) == 0
+    assert lines == ["one", "two"]
+
+
+def test_put_timeout_kills_the_process(fake_ssh, monkeypatch, tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("data")
+    monkeypatch.setattr(
+        fake_ssh, "_base", lambda: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    with pytest.raises(TimeoutError, match="timed out"):
+        fake_ssh.put(source, "remote/source.txt", timeout=0.05)
+
+
+def test_get_timeout_kills_the_process_and_cleans_staging(fake_ssh, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        fake_ssh, "_base", lambda: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    local = tmp_path / "local"
+    with pytest.raises(TimeoutError, match="timed out"):
+        fake_ssh.get("remote/pkg", local, timeout=0.05)
+    assert not local.exists()
+    assert not any(p.name.startswith(".incoming-") for p in tmp_path.iterdir())

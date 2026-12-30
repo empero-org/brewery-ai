@@ -54,7 +54,8 @@ def import_image_folder(data_dir: Path, name: str, folder: str | Path, *, trigge
     out_dir = data_dir / name
     img_dir = out_dir / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
-    records, seen = [], set()
+    records: list[dict[str, Any]] = []
+    seen: set[Any] = set()
     skipped: Counter = Counter()
     for src in files:
         size = _image_size(src)
@@ -119,7 +120,8 @@ def import_image_hub(
     except Exception:
         pass
     ds = ds.shuffle(seed=42, buffer_size=max(100, min(2000, max_rows * 4)))
-    records, seen = [], set()
+    records: list[dict[str, Any]] = []
+    seen: set[Any] = set()
     skipped: Counter = Counter()
     say(f"0/{max_rows} images")
     for i, row in enumerate(ds):

@@ -277,3 +277,52 @@ def test_older_pytorch_without_including_emulation(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda i: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", old_api)
     assert device_info()["bf16"] is True
+
+
+def test_nvidia_smi_windows_exe_and_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(probe.os, "name", "nt")
+    monkeypatch.setattr(probe.shutil, "which", lambda name: "C:/tools/nvidia-smi.exe" if name == "nvidia-smi.exe" else None)
+    assert probe._nvidia_smi() == "C:/tools/nvidia-smi.exe"
+
+    monkeypatch.setattr(probe.shutil, "which", lambda name: None)
+    system_root = tmp_path / "Windows"
+    (system_root / "System32").mkdir(parents=True)
+    smi = system_root / "System32" / "nvidia-smi.exe"
+    smi.write_text("", encoding="utf-8")
+    monkeypatch.setenv("SystemRoot", str(system_root))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "Program Files"))
+    assert probe._nvidia_smi() == str(smi)
+
+
+@pytest.mark.parametrize(
+    "platform,driver,expected",
+    [
+        ("linux", "13.0", None),
+        ("linux", "12.8", "https://download.pytorch.org/whl/cu128"),
+        ("linux", None, None),
+        ("win32", "13.0", "https://download.pytorch.org/whl/cu128"),
+        ("win32", "12.6", "https://download.pytorch.org/whl/cu126"),
+        ("win32", None, "https://download.pytorch.org/whl/cu128"),
+    ],
+)
+def test_local_torch_index_never_leaves_windows_nvidia_on_cpu_wheels(monkeypatch, platform, driver, expected):
+    from brewery_ai.remote import bootstrap
+
+    monkeypatch.setattr(bootstrap.sys, "platform", platform)
+    assert bootstrap.local_torch_index({"gpus": [{"vendor": "nvidia"}], "cuda_driver_version": driver}) == expected
+    assert bootstrap.local_torch_index({"gpus": [], "cuda_driver_version": None}) is None
+    assert bootstrap.local_torch_index({"gpus": [{"vendor": "amd"}], "cuda_driver_version": None}) is None
+
+
+def test_local_install_fetches_torch_from_the_cuda_index_first(project, monkeypatch):
+    from brewery_ai.agent.tools import compute
+
+    ran, shown = [], []
+    monkeypatch.setattr(compute.bootstrap, "local_torch_index", lambda report: "https://example.test/cu128")
+    monkeypatch.setattr(compute.subprocess, "run", lambda cmd, **kw: ran.append(cmd[4:]) or types.SimpleNamespace(returncode=0, stdout="", stderr=""))
+    project.state.compute.hardware = {"gpus": [{"vendor": "nvidia"}], "torch": {"installed": False}}
+    ctx = types.SimpleNamespace(project=project, cache={}, confirm_or_raise=lambda title, details="": shown.append(details))
+    compute.install_local_training_packages(ctx, {})
+    assert ran[0] == ["torch", "--index-url", "https://example.test/cu128"]
+    assert "torch" not in ran[1] and "--index-url" not in ran[1] and any(r.startswith("transformers") for r in ran[1])
+    assert "https://example.test/cu128" in shown[0]  # the user approves the exact commands

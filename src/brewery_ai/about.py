@@ -18,6 +18,8 @@ WEBSITE = "https://empero.org"
 GITHUB_ORG = "https://github.com/empero-org"
 REPO_URL = "https://github.com/empero-org/brewery-ai"
 HF_ORG = "https://huggingface.co/empero-ai"
+# Brewery is not on PyPI, so every install command has to name the repository.
+INSTALL_TRAIN = f"{DIST_NAME}[train] @ git+{REPO_URL}.git"
 CONTACT = "hello@empero.org"
 
 # Tags every model card gets, so brews are discoverable on the Hub.

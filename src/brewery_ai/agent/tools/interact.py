@@ -104,6 +104,21 @@ def explain_term(ctx: ToolContext, args: dict[str, Any]) -> Any:
     return entry
 
 
+@tool(
+    "show_tutorial",
+    "Get a short guided walkthrough for a common goal (character bot, domain expert, style transfer, dataset classifier), at the user's level. Use it when the user is getting started or asks 'how do I ...'.",
+    {"use_case": {"type": "string", "description": "e.g. 'character bot', 'domain expert', 'style transfer', 'classifier'"}},
+    ["use_case"],
+)
+def show_tutorial(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.agent.tutorials import get_tutorial
+
+    t = get_tutorial(args["use_case"], ctx.level)
+    if t is None:
+        return {"use_case": args["use_case"], "note": "no tutorial for that; walk the user through goal -> compute -> base model -> data -> recipe -> brew -> taste test -> bottle -> share"}
+    return t
+
+
 def require(value: Any, message: str) -> Any:
     if not value:
         raise ToolError(message)

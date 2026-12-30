@@ -22,12 +22,13 @@ import torch
 import torch.nn.functional as F
 
 from brewery_ai.etf.render import IGNORE_INDEX
+from brewery_ai.train.rl_losses import ipo_loss, simpo_loss
 
 
 def selective_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """log p(label) per position without materialising a full fp32 log-softmax for the whole batch."""
     out = []
-    for row_logits, row_labels in zip(logits, labels):
+    for row_logits, row_labels in zip(logits, labels, strict=True):
         row = row_logits.float()
         lse = torch.logsumexp(row, dim=-1)
         picked = row.gather(-1, row_labels.clamp_min(0).unsqueeze(-1)).squeeze(-1)
@@ -69,7 +70,7 @@ def precompute_reference(model: Any, dataset: Any, collator: Any, batch_size: in
         labels = batch["labels"].to(device)
         logps, _ = sequence_logps(model, ids, mask, labels)
         b = len(feats)
-        for c, r in zip(logps[:b].tolist(), logps[b:].tolist()):
+        for c, r in zip(logps[:b].tolist(), logps[b:].tolist(), strict=True):
             out.append((float(c), float(r)))
         if status is not None and (start // batch_size) % 10 == 0:
             status.set(message=f"computing reference scores {min(start + batch_size, total)}/{total}")
@@ -79,16 +80,18 @@ def precompute_reference(model: Any, dataset: Any, collator: Any, batch_size: in
 
 
 def make_dpo_trainer_class():
-    from transformers import Trainer
+    from brewery_ai.train.compile_safe import make_compile_safe_trainer_class
 
-    class DPOTrainer(Trainer):
+    class DPOTrainer(make_compile_safe_trainer_class()):
         """HF Trainer with the DPO objective and DPO metrics in the logs."""
 
-        def __init__(self, *args, beta: float = 0.1, label_smoothing: float = 0.0, sft_weight: float = 0.0, **kwargs):
+        def __init__(self, *args, beta: float = 0.1, label_smoothing: float = 0.0, sft_weight: float = 0.0, loss_type: str = "dpo", gamma: float = 0.5, **kwargs):
             super().__init__(*args, **kwargs)
             self.beta = beta
             self.label_smoothing = label_smoothing
             self.sft_weight = sft_weight
+            self.loss_type = loss_type
+            self.gamma = gamma
             self.model_accepts_loss_kwargs = False
             self._metrics: dict[str, list[float]] = defaultdict(list)
 
@@ -99,7 +102,12 @@ def make_dpo_trainer_class():
             pc, pr = logps[:b], logps[b:]
             rc = inputs["ref_chosen_logps"].to(pc.dtype)
             rr = inputs["ref_rejected_logps"].to(pr.dtype)
-            loss, rew_c, rew_r = dpo_loss(pc, pr, rc, rr, self.beta, self.label_smoothing)
+            if self.loss_type == "simpo":
+                loss, rew_c, rew_r = simpo_loss(pc, pr, ntok[:b], ntok[b:], self.beta, self.gamma)
+            elif self.loss_type == "ipo":
+                loss, rew_c, rew_r = ipo_loss(pc, pr, rc, rr, self.beta)
+            else:
+                loss, rew_c, rew_r = dpo_loss(pc, pr, rc, rr, self.beta, self.label_smoothing)
             if self.sft_weight:
                 nll = -(pc / ntok[:b].clamp_min(1)).mean()
                 loss = loss + self.sft_weight * nll

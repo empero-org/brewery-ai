@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from brewery_ai.backends.base import ToolCall, ToolSpec, validate_arguments
 
@@ -47,11 +48,11 @@ class Declined(ToolError):
 
 @dataclass
 class ToolContext:
-    project: "Project"
+    project: Project
     ui: UI
-    settings: "Settings"
-    backend: "Backend"
-    jobs: "JobManager"
+    settings: Settings
+    backend: Backend
+    jobs: JobManager
     cache: dict[str, Any] = field(default_factory=dict)
 
     @property

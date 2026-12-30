@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import torch
+
+from brewery_ai.hardware.kernels import LOW_PRECISION, attention_support, choose_attention, float8_recipe, low_precision_support
 
 log = logging.getLogger("brewery.train")
 
@@ -33,10 +37,7 @@ def device_info() -> dict[str, Any]:
     return {"device": "cpu", "count": 0, "bf16": False}
 
 
-def resolve_precision(requested: str, model_info: Any) -> str:
-    dev = device_info()
-    if requested != "auto":
-        return requested
+def _auto_precision(dev: dict[str, Any], model_info: Any) -> str:
     if dev["device"] == "cuda":
         if dev["bf16"]:
             return "bf16"
@@ -49,15 +50,68 @@ def resolve_precision(requested: str, model_info: Any) -> str:
     return "fp32"
 
 
+def resolve_precision(requested: str, model_info: Any) -> str:
+    dev = device_info()
+    if requested == "auto":
+        return _auto_precision(dev, model_info)
+    if requested in LOW_PRECISION:
+        ok, reason = low_precision_support(requested)
+        if not ok:
+            fallback = _auto_precision(dev, model_info)
+            log.warning("precision %s is not available here (%s); falling back to %s", requested, reason, fallback)
+            return fallback
+    return requested
+
+
 def torch_dtype(precision: str) -> torch.dtype:
-    return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
+    return {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp32": torch.float32,
+        # low-precision formats keep bf16 weights: fp8 casts per matmul, MX/NVFP4 fake-quantise
+        "fp8": torch.bfloat16,
+        "mxfp8": torch.bfloat16,
+        "nvfp4": torch.bfloat16,
+    }[precision]
+
+
+def apply_low_precision(model: Any, precision: str) -> None:
+    """Switch a loaded bf16 model into a low-precision training format (torchao).
+
+    fp8 replaces the linear layers with float8 matmuls (Ada and newer). mxfp8 and nvfp4
+    are quantisation-aware training: weights and activations are fake-quantised to the
+    Blackwell block-scaled format every forward while the compute stays bf16, so the
+    trained model is ready for that format at inference.
+    """
+    if precision == "fp8":
+        from torchao.float8 import Float8LinearConfig, Float8LinearRecipeName, convert_to_float8_training
+
+        cap = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else None
+        recipe = Float8LinearRecipeName(float8_recipe(cap))
+        convert_to_float8_training(model, config=Float8LinearConfig.from_recipe_name(recipe))
+        return
+    if precision in ("mxfp8", "nvfp4"):
+        from torchao.prototype.mx_formats import MXDynamicActivationMXWeightConfig, NVFP4DynamicActivationNVFP4WeightConfig
+        from torchao.quantization import quantize_
+        from torchao.quantization.qat import QATConfig
+
+        base = MXDynamicActivationMXWeightConfig() if precision == "mxfp8" else NVFP4DynamicActivationNVFP4WeightConfig()
+        quantize_(model, QATConfig(base, step="prepare"))
+        return
+    raise ValueError(f"not a low-precision training format: {precision}")
 
 
 def load_tokenizer(model_info: Any, source: str | None = None) -> Any:
     """Tokenizer of the base model (or of an earlier stage's output folder ``source``)."""
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(source or model_info.id, token=hf_token())
+    loading = getattr(getattr(model_info, "profile", None), "loading", None) or {}
+    kwargs: dict[str, Any] = {"token": hf_token()}
+    if loading.get("tokenizer_subfolder"):
+        kwargs["subfolder"] = loading["tokenizer_subfolder"]
+    if loading.get("trust_remote_code"):
+        kwargs["trust_remote_code"] = True
+    tok = AutoTokenizer.from_pretrained(source or model_info.id, **kwargs)
     donor_id = model_info.variant.chat_template_from
     if donor_id and donor_id != model_info.id and not getattr(tok, "chat_template", None):
         donor = AutoTokenizer.from_pretrained(donor_id, token=hf_token())
@@ -85,32 +139,193 @@ def stop_token_ids(tokenizer: Any, model_info: Any) -> list[int]:
     return ids
 
 
-def load_model(model_info: Any, method: str, precision: str, attn_implementation: str | None = None, source: str | None = None) -> Any:
+def load_extra_kwargs(model_info: Any) -> dict[str, Any]:
+    """Extra ``from_pretrained`` kwargs the profile declares under ``loading`` (e.g. ``trust_remote_code``).
+
+    Custom remote-code architectures (Quark and friends) need ``trust_remote_code=True``; a job
+    embeds a snapshot of its profile, so remote workers get the flag too. It is only ever enabled
+    by an explicit profile declaration - never implicitly - because remote code executes the
+    repository's own Python.
+    """
+    loading = getattr(getattr(model_info, "profile", None), "loading", None) or {}
+    extra: dict[str, Any] = {}
+    if loading.get("trust_remote_code"):
+        extra["trust_remote_code"] = True
+    return extra
+
+
+def resolve_attention(requested: str | None, model_info: Any) -> str:
+    """Pick the attention implementation: explicit, profile default, or auto (best installed).
+
+    An implementation this machine cannot run (wrong GPU generation, package missing) warns
+    and falls back to sdpa instead of failing the run at load time.
+    """
+    attn = requested or model_info.profile.loading.get("attn_implementation", "sdpa")
+    if attn == "auto":
+        return choose_attention()
+    ok, reason = attention_support(attn)
+    if not ok:
+        log.warning("attention %s is not available here (%s); using sdpa", attn, reason)
+        return "sdpa"
+    return attn
+
+
+def liger_available() -> bool:
+    """Whether liger-kernel can run here (the package is installed and there is a CUDA GPU)."""
+    return torch.cuda.is_available() and importlib.util.find_spec("liger_kernel") is not None
+
+
+def apply_liger(model: Any) -> bool:
+    """Patch the model with liger-kernel fused kernels (linear CE, RMSNorm, RoPE, SwiGLU).
+
+    Returns True when the architecture has a liger patch. The fused linear cross-entropy
+    keeps the logits from ever being materialised, so it replaces the chunked CE trainer
+    as well. Unknown architectures (or a missing package) warn and keep the stock kernels.
+    """
+    if not liger_available():
+        log.warning("liger-kernel is not installed here (or there is no CUDA GPU); keeping the stock kernels")
+        return False
+    try:
+        import inspect
+
+        import liger_kernel.transformers as lt
+    except Exception as exc:  # noqa: BLE001 - a broken install must not kill the run
+        log.warning("liger-kernel could not be imported (%s); keeping the stock kernels", exc)
+        return False
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    fn = getattr(lt, f"apply_liger_kernel_to_{model_type}", None)
+    if fn is None:
+        log.warning("liger-kernel has no patch for model type %r; keeping the stock kernels", model_type)
+        return False
+    wanted = {"fused_linear_cross_entropy": True, "rms_norm": True, "rope": True, "swiglu": True, "model": model}
+    params = inspect.signature(fn).parameters
+    fn(**{k: v for k, v in wanted.items() if k in params})
+    return True
+
+
+def nvfp4_weight_support() -> tuple[bool, str]:
+    """Whether torchao can quantise the frozen base weights to NVFP4 here (Blackwell + mslk)."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False, "needs a CUDA GPU"
+        cap = tuple(torch.cuda.get_device_capability(0))
+    except Exception as exc:
+        return False, str(exc)
+    if cap.__lt__((10, 0)):
+        return False, f"needs Blackwell (compute capability 10.0+), this GPU is sm_{cap[0]}{cap[1]}"
+    if importlib.util.find_spec("torchao") is None:
+        return False, "needs torchao"
+    if importlib.util.find_spec("mslk") is None:
+        return False, "needs the mslk package (NVFP4 kernels)"
+    return True, ""
+
+
+def configure_moe_aux_loss(model: Any, coef: float) -> bool:
+    """Turn on the router load-balancing auxiliary loss for MoE models.
+
+    MoE models add ``coef * aux_loss`` to the LM loss themselves when output_router_logits
+    is on; dense models have no router, so this returns False.
+    """
+    cfg = getattr(model, "config", None)
+    if cfg is None or not hasattr(cfg, "output_router_logits"):
+        return False
+    cfg.output_router_logits = True
+    cfg.router_aux_loss_coef = float(coef)
+    return True
+
+
+def apply_rope_scaling(model: Any, factor: float) -> None:
+    """Extend the context window with YaRN RoPE scaling (factor x the trained length).
+
+    Sets the transformers rope_scaling block and stretches max_position_embeddings so the
+    attention mask allows the longer sequences. Meant for continued pre-training.
+    """
+    cfg = model.config
+    orig = int(getattr(cfg, "max_position_embeddings", 0) or 0)
+    if orig.__le__(0):
+        raise ValueError("this model has no max_position_embeddings to scale")
+    cfg.rope_scaling = {"rope_type": "yarn", "factor": float(factor), "original_max_position_embeddings": orig}
+    cfg.max_position_embeddings = int(orig * factor)
+
+
+def _check_download_space(model_info: Any, source: str | None) -> None:
+    """Refuse to start a download the disk cannot hold.
+
+    Filling the disk takes the whole machine down and the run with it, and the failure
+    arrives only after gigabytes have been written. The check is skipped when the size
+    is not known (an unknown size must not block a download) or when the weights are
+    already on disk.
+    """
+    if source:
+        return  # a local folder, not a download
+    from brewery_ai.hardware.disk import check_free_space, model_download_gb
+
+    params_b = getattr(getattr(model_info, "variant", None), "params_b", None) or getattr(model_info, "params_b", None)
+    needed = model_download_gb(getattr(model_info, "id", ""), params_b)
+    if needed <= 0:
+        return
+    cache = os.environ.get("HF_HOME") or os.environ.get("TRANSFORMERS_CACHE") or os.path.join(Path.home(), ".cache", "huggingface")
+    check_free_space(cache, needed, what=f"the download of {getattr(model_info, 'id', 'the base model')}")
+
+
+def load_model(model_info: Any, method: str, precision: str, attn_implementation: str | None = None, source: str | None = None, quant: str = "nf4") -> Any:
     from transformers import AutoModelForCausalLM
 
+    loading = getattr(getattr(model_info, "profile", None), "loading", None) or {}
+    auto_class = str(loading.get("auto_class") or "causal_lm").lower()
+    if auto_class in ("image_text_to_text", "conditional_generation"):
+        from transformers import AutoModelForImageTextToText
+
+        model_cls: Any = AutoModelForImageTextToText
+    else:
+        model_cls = AutoModelForCausalLM
+
     dtype = torch_dtype(precision)
+    attn = resolve_attention(attn_implementation, model_info)
     kwargs: dict[str, Any] = {
         "dtype": dtype,
-        "attn_implementation": attn_implementation or model_info.profile.loading.get("attn_implementation", "sdpa"),
+        "attn_implementation": attn,
         "token": hf_token(),
     }
     dev = device_info()
     if dev["device"] == "cuda":
         kwargs["device_map"] = {"": int(os.environ.get("LOCAL_RANK", 0))}
+    nvfp4 = False
     if method == "qlora":
         if dev["device"] != "cuda":
-            raise RuntimeError("QLoRA needs an NVIDIA GPU (bitsandbytes). Use LoRA on this machine.")
-        from transformers import BitsAndBytesConfig
+            raise RuntimeError("QLoRA needs a CUDA or ROCm GPU (bitsandbytes multi-backend). Use LoRA on this machine.")
+        if quant == "nvfp4":
+            ok, reason = nvfp4_weight_support()
+            if ok:
+                nvfp4 = True
+            else:
+                log.warning("nvfp4 weight quantization is not available here (%s); using nf4 instead", reason)
+        if not nvfp4:
+            from transformers import BitsAndBytesConfig
 
-        kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=dtype,
-            bnb_4bit_quant_storage=dtype,
-        )
-    model = AutoModelForCausalLM.from_pretrained(source or model_info.id, **kwargs)
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype,
+                # Keep the 4-bit payload in uint8. Using bf16 here doubles the
+                # memory footprint and makes 8B QLoRA runs OOM on smaller GPUs.
+                bnb_4bit_quant_storage=torch.uint8,
+            )
+    kwargs.update(load_extra_kwargs(model_info))
+    _check_download_space(model_info, source)
+    model: Any = model_cls.from_pretrained(source or model_info.id, **kwargs)
+    model._brewery_quant = "nvfp4" if nvfp4 else ("nf4" if method == "qlora" else None)
     model.config.use_cache = False
+    if nvfp4:
+        from torchao.prototype.mx_formats import NVFP4WeightOnlyConfig
+        from torchao.quantization import quantize_
+
+        quantize_(model, NVFP4WeightOnlyConfig())
+    if precision in LOW_PRECISION:
+        apply_low_precision(model, precision)
     return model
 
 
@@ -184,10 +399,14 @@ def _module_name(model: Any, module: Any) -> str | None:
 def apply_lora(model: Any, job: Any, model_info: Any, token_ids: list[int] | None = None) -> Any:
     """Wrap ``model`` with LoRA. ``token_ids`` (rows repaired by fix_untrained_tokens) become trainable
     token rows that are saved inside the adapter, so the repair survives loading onto the original base."""
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, VeraConfig, get_peft_model
 
     settings = job.lora
     names = settings.targets if isinstance(settings.targets, list) else model_info.lora_targets(settings.targets)
+    if getattr(settings, "variant", "lora") == "vera":
+        if job.runtime.gradient_checkpointing:
+            model.enable_input_require_grads()
+        return get_peft_model(model, VeraConfig(r=settings.rank, target_modules=lora_target_regex(model, names), vera_dropout=settings.dropout, task_type="CAUSAL_LM"))
     config_kwargs: dict[str, Any] = {
         "r": settings.rank,
         "lora_alpha": settings.alpha,
@@ -198,6 +417,8 @@ def apply_lora(model: Any, job: Any, model_info: Any, token_ids: list[int] | Non
         "use_rslora": settings.use_rslora,
         "use_dora": settings.use_dora,
     }
+    if getattr(settings, "init", "default") != "default":
+        config_kwargs["init_lora_weights"] = settings.init
     if settings.train_experts:
         params = model_info.profile.pipeline.get("expert_parameters") or ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
         config_kwargs["target_parameters"] = params
@@ -216,6 +437,29 @@ def apply_lora(model: Any, job: Any, model_info: Any, token_ids: list[int] | Non
         model.enable_input_require_grads()
     peft_model = get_peft_model(model, LoraConfig(**config_kwargs))
     return peft_model
+
+
+def loraplus_param_groups(model: Any, optimizer: Any, ratio: float) -> Any:
+    """LoRA+: split the optimizer groups so the lora_B (up-projection) matrices train at ratio x the LR.
+
+    The A matrices are randomly initialised and the B matrices are zero, so giving B the
+    higher learning rate lets it catch up faster (Hayou et al., 2024).
+    """
+    if not ratio or ratio == 1.0:
+        return optimizer
+    names = {id(p): n for n, p in model.named_parameters()}
+    groups = []
+    for group in optimizer.param_groups:
+        up = [p for p in group["params"] if ".lora_B." in names.get(id(p), "")]
+        rest = [p for p in group["params"] if ".lora_B." not in names.get(id(p), "")]
+        if rest:
+            groups.append(dict(group, params=rest))
+        if up:
+            higher = dict(group, params=up, lr=group["lr"] * ratio)
+            higher.pop("initial_lr", None)
+            groups.append(higher)
+    optimizer.param_groups = groups
+    return optimizer
 
 
 def count_parameters(model: Any) -> tuple[int, int]:

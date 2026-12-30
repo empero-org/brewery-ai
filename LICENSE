@@ -1,42 +1,88 @@
-Brewery License
-(MIT License with a commercial revenue threshold)
+EMPERO RESEARCH LICENSE v1.0
+Copyright (c) 2026 Empero. All rights reserved.
 
-Copyright (c) 2026 Empero (https://empero.org)
+This text is the Empero Research License v1.0, adapted from its model-weights
+form to apply to software, for distribution with Brewery.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. DEFINITIONS
 
-1. The above copyright notice, this permission notice and the Commercial
-   Threshold below shall be included in all copies or substantial portions of
-   the Software.
+   "Licensor" means Empero.
 
-2. Commercial Threshold. The permission above is granted to individuals and
-   to Organizations whose gross revenue, together with that of their
-   Affiliates, does not exceed USD 2,000,000 (two million US dollars) per
-   month, averaged over the twelve (12) months preceding the use. An
-   Organization above this threshold must obtain a separate commercial
-   license from Empero before using, modifying or distributing the Software
-   or any derivative work of it. Contact: hello@empero.org.
+   "Software" means the Brewery AI software, including its source code,
+   documentation, configuration files, and accompanying materials distributed
+   under this Empero Research License v1.0.
 
-   "Organization" means a company, partnership, trust or other legal entity.
-   "Affiliate" means any entity that controls, is controlled by, or is under
-   common control with an Organization, where "control" means ownership of
-   more than 50% of the voting interests or the power to direct its
-   management.
+   "Derivative" means any modification, adaptation, extension, plugin, build
+   configuration, or other work derived from the Software or built/trained
+   using the Software or its outputs.
 
-3. Models, datasets and other outputs that you create by using the Software
-   are not derivative works of the Software and are not subject to this
-   license. They remain subject to the licenses and terms of the base models
-   and datasets used to create them.
+   "Commercial Use" means any use intended for or directed toward commercial
+   advantage, monetary compensation, or revenue generation, including without
+   limitation:
+     (a) integrating or deploying the Software or any Derivative into any product,
+         application, or service that generates direct or indirect revenue;
+     (b) offering the Software or any Derivative as a hosted API, hosted
+         service, SaaS, or managed service (whether free-tier or paid);
+     (c) using the Software or its outputs (including models trained with it)
+         for commercial data filtering, dataset curation, distillation,
+         synthetic data generation, reward modeling, or training/improving any
+         commercial AI model or product; or
+     (d) deploying the Software or any Derivative in internal production workflows
+         of a for-profit organization.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+   "Non-Commercial Research Use" means use solely for academic research,
+   scientific evaluation, benchmarking, education, or personal non-commercial
+   experimentation that does not constitute Commercial Use.
+
+2. GRANT OF NON-COMMERCIAL LICENSE
+
+   Subject to your strict compliance with the terms of this License, Licensor
+   hereby grants you a non-exclusive, worldwide, non-transferable, revocable,
+   royalty-free license to download, copy, run, modify, extend, and
+   redistribute the Software and Derivatives SOLELY for Non-Commercial Research
+   Use.
+
+3. COMMERCIAL USE RESTRICTION & LICENSING
+
+   ALL COMMERCIAL USE IS STRICTLY PROHIBITED WITHOUT A SEPARATE WRITTEN
+   COMMERCIAL LICENSE AGREEMENT EXECUTED WITH EMPERO.
+
+   Without limiting the foregoing, you may NOT, without a valid Commercial
+   License from Empero:
+     (a) use the Software or any Derivative in any revenue-generating product,
+         platform, or service;
+     (b) expose or serve the Software or any Derivative via any commercial or
+         publicly hosted API;
+     (c) use the Software or its outputs to train, fine-tune, filter, label, or
+         improve any downstream model or dataset used for Commercial Use; or
+     (d) sell, sublicense, rent, lease, or otherwise monetize the Software or
+         any Derivative.
+
+   To inquire about a Commercial License, contact Empero at:
+   https://empero.org  |  hello@empero.org
+
+4. REDISTRIBUTION & ATTRIBUTION
+
+   If you redistribute the Software or any Derivative for Non-Commercial Research
+   Use, you must:
+     (a) include a copy of this Empero Research License v1.0 prominently with
+         the distribution;
+     (b) retain all copyright and attribution notices ("Built with Brewery by
+         Empero"); and
+     (c) bind any downstream recipients to terms no less restrictive than this
+         License (including the prohibition on Commercial Use and commercial
+         distillation without a license from Empero).
+
+5. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   EMPERO BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+6. TERMINATION
+
+   This License and the rights granted hereunder will terminate automatically
+   upon any breach of its terms, including any unauthorized Commercial Use.

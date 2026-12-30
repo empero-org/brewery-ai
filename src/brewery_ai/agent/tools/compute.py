@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from brewery_ai.agent.tools.base import ToolContext, ToolError, tool
@@ -125,11 +125,16 @@ def install_local_training_packages(ctx: ToolContext, args: dict[str, Any]) -> A
         reqs = bootstrap.worker_requirements(get_model(model_id), "lora")
     report = ctx.project.state.compute.hardware or {}
     pkgs = ["torch", *reqs] if not (report.get("torch") or {}).get("installed") else reqs
-    cmd = [sys.executable, "-m", "pip", "install", *pkgs]
-    ctx.confirm_or_raise("Install the training packages on this computer?", details=" ".join(cmd) + "\n(PyTorch alone is a few GB.)")
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise ToolError("pip install failed:\n" + "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-12:]))
+    pip = [sys.executable, "-m", "pip", "install"]
+    index = bootstrap.local_torch_index(report) if "torch" in pkgs else None
+    # A CUDA index only hosts PyTorch and its dependencies, so the other packages need their own call.
+    cmds = [[*pip, "torch", "--index-url", index], [*pip, *reqs]] if index else [[*pip, *pkgs]]
+    details = "\n".join(" ".join(cmd) for cmd in cmds)
+    ctx.confirm_or_raise("Install the training packages on this computer?", details=details + "\n(PyTorch alone is a few GB.)")
+    for cmd in cmds:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ToolError("pip install failed:\n" + "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-12:]))
     gpu_error = hw_probe.gpu_runtime_error(report)
     ctx.project.state.compute.prepared = gpu_error is None
     ctx.cache.pop("local_hardware", None)
@@ -328,6 +333,127 @@ def prepare_server(ctx: ToolContext, args: dict[str, Any]) -> Any:
     compute.prepared = True
     compute.remote_root = result["root"]
     compute.hardware = result["hardware"]
-    compute.requirements = reqs
+    compute.requirements = reqs  # type: ignore[attr-defined]
+
     ctx.project.save()
     return {"ready": True, "versions": result["versions"], "steps": lines}
+
+
+@tool(
+    "rent_gpu",
+    "Rent a cloud GPU on RunPod under a hard spending cap (asks the user first). Returns the instance and its SSH address; "
+    "the project then uses it as its server. Needs RUNPOD_API_KEY in the environment.",
+    {
+        "gpu": {"type": "string", "description": "catalog GPU key (e.g. rtx4090, a100_80, h100)"},
+        "hours": {"type": "number", "description": "how long the job needs, for the estimate"},
+        "budget_usd": {"type": "number", "description": "hard spending cap in USD"},
+        "spot": {"type": "boolean", "description": "ask for an interruptible (spot) pod"},
+    },
+    ["gpu", "hours", "budget_usd"],
+    activity="renting a GPU",
+)
+def rent_gpu(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.hardware import cost as cost_mod
+    from brewery_ai.remote.runpod import RunPodError, RunPodProvider
+
+    gpu = str(args["gpu"])
+    hours = float(args["hours"])
+    budget = float(args["budget_usd"])
+    estimate = cost_mod.cost_usd(gpu, hours)
+    if estimate is None:
+        raise ToolError(f"the catalog has no rental price for {gpu}; use a catalog key such as rtx4090, a100_80 or h100")
+    if estimate > budget:
+        raise ToolError(f"estimated ${estimate:.2f} for {hours:g}h of {gpu} is above the ${budget:.2f} budget")
+    ctx.confirm_or_raise(f"Rent {gpu} for up to {hours:g}h (about ${estimate:.2f}, hard cap ${budget:.2f})?", details="This spends real money on RunPod until the instance is terminated.")
+    import time
+
+    from brewery_ai.remote.rental import enforce_rental_budget
+
+    ended = enforce_rental_budget(ctx.project)  # settle any older rental that already reached its cap
+    try:
+        provider = RunPodProvider()
+        instance = provider.provision(gpu=gpu, spot=bool(args.get("spot")), max_hourly=budget / max(hours, 1e-9))
+    except RunPodError as exc:
+        raise ToolError(f"rental failed: {exc}") from exc
+    rentals = list(getattr(ctx.project.state, "rentals", None) or [])
+    rentals.append({
+        "instance_id": instance.instance_id, "provider": instance.provider, "gpu": gpu, "hourly_cost": instance.hourly_cost,
+        "budget_usd": budget, "hours": hours, "spot": bool(instance.spot), "host": instance.spec.host, "port": instance.spec.port,
+        "user": instance.spec.user, "key": instance.spec.key, "state": "running", "started_at": time.time(),
+    })
+    ctx.project.state.rentals = rentals  # type: ignore[attr-defined]
+    compute = ctx.project.state.compute
+    compute.kind = "ssh"
+    compute.ssh = instance.spec.to_dict()
+    compute.provider = instance.provider
+    compute.remote_root = None
+    compute.prepared = False
+    ctx.project.save()
+    return {
+        "instance_id": instance.instance_id, "provider": instance.provider, "ssh": instance.spec.label, "port": instance.spec.port,
+        "key": instance.spec.key, "hourly_cost": instance.hourly_cost, "budget_usd": budget, "spot": instance.spot,
+        "terminated_over_budget": ended,
+        "next": "prepare_server, then start_training; terminate_rental when done",
+    }
+
+
+@tool(
+    "terminate_rental",
+    "Terminate a rented cloud GPU so the meter stops (asks the user first).",
+    {"instance_id": {"type": "string"}},
+    ["instance_id"],
+)
+def terminate_rental(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.remote.runpod import RunPodError, RunPodProvider
+
+    instance_id = str(args["instance_id"])
+    ctx.confirm_or_raise(f"Terminate the rented instance {instance_id}?")
+    try:
+        RunPodProvider().terminate_id(instance_id)
+    except RunPodError as exc:
+        raise ToolError(f"could not terminate {instance_id}: {exc}") from exc
+    rentals = list(getattr(ctx.project.state, "rentals", None) or [])
+    for record in rentals:
+        if record.get("instance_id") == instance_id:
+            record["state"] = "terminated"
+
+    ctx.project.state.rentals = rentals  # type: ignore[attr-defined]
+    ctx.project.save()
+    return {"terminated": instance_id}
+
+
+@tool(
+    "submit_notebook",
+    "Run a staged training run (runs/JOB_ID/ with job.yaml + data/) on Kaggle free GPU as a notebook kernel. "
+    "Needs the kaggle CLI + credentials. Asks the user first.",
+    {
+        "run_dir": {"type": "string", "description": "staged run folder, e.g. runs/JOB_ID"},
+        "owner": {"type": "string", "description": "Kaggle username"},
+        "slug": {"type": "string", "description": "kernel slug (default: the run folder name)"},
+        "gpu": {"type": "string", "description": "T4 (default) or none"},
+        "timeout": {"type": "number", "description": "give up after this many seconds (default 3600)"},
+    },
+    ["run_dir", "owner"],
+    activity="submitting a Kaggle notebook",
+)
+def submit_notebook(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    from brewery_ai.remote import notebook as nb
+
+    run_dir = Path(args["run_dir"])
+    if not run_dir.is_absolute():
+        run_dir = ctx.project.root / run_dir
+    if not (run_dir / "job.yaml").exists():
+        raise ToolError(f"{run_dir} is not a staged run (no job.yaml)")
+    owner = str(args["owner"])
+    slug = str(args.get("slug") or run_dir.name.lower().replace('_', '-'))
+    platform = nb.KagglePlatform(owner, slug, workdir=run_dir / ".kaggle_kernel")
+    if not platform.available():
+        raise ToolError("the Kaggle target needs `pip install kaggle` + credentials (~/.kaggle/kaggle.json or KAGGLE_USERNAME/KAGGLE_KEY)")
+    gpu = str(args.get("gpu") or "T4")
+    ctx.confirm_or_raise(f"Submit {run_dir.name} to Kaggle as {platform.kernel_id} ({gpu} GPU)?")
+    files = nb.stage_payload(run_dir)
+    try:
+        job = nb.run_notebook_job(platform, nb.NOTEBOOK_SCRIPT, files, gpu=gpu, timeout=float(args.get("timeout") or 3600.0), poll_interval=5.0)
+    except RuntimeError as exc:
+        raise ToolError(f"notebook job failed: {exc}") from exc
+    return {"id": job.id, "platform": job.platform, "status": job.status, "error": job.error}

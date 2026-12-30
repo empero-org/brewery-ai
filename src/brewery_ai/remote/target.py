@@ -9,16 +9,20 @@ allows commands (no rsync or SFTP needed on the remote side).
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from brewery_ai.remote.sshutil import SSHSpec, check_option, validate_spec
 
@@ -33,7 +37,7 @@ class RunResult:
     def ok(self) -> bool:
         return self.code == 0
 
-    def raise_for_error(self, what: str = "command") -> "RunResult":
+    def raise_for_error(self, what: str = "command") -> RunResult:
         if self.code != 0:
             tail = (self.stderr or self.stdout).strip().splitlines()[-15:]
             raise RuntimeError(f"{what} failed (exit {self.code}):\n" + "\n".join(tail))
@@ -41,7 +45,75 @@ class RunResult:
 
 
 def _tar_filter_kwargs() -> dict:
-    return {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    """Use tar's data filter only on Python builds that support the argument."""
+    return {"filter": "data"} if "filter" in inspect.signature(tarfile.TarFile.extract).parameters else {}
+
+
+def _remote_location(remote: str) -> tuple[str, str, str]:
+    """Return a safe remote destination, parent, and basename."""
+    if not isinstance(remote, str) or not remote or "\x00" in remote or any(ord(c) < 32 for c in remote):
+        raise ValueError(f"unsafe remote path {remote!r}")
+    dest = remote.rstrip("/")
+    parts = dest.split("/")
+    if (not dest or dest in ("~", "~/") or any(part in (".", "..") for part in parts)
+            or "" in parts[1:]):
+        raise ValueError(f"unsafe remote path {remote!r}")
+    name = parts[-1]
+    if name in ("", ".", "..", "~"):
+        raise ValueError(f"unsafe remote basename {name!r}")
+    parent = dest.rsplit("/", 1)[0] if "/" in dest else "."
+    return dest, parent or "/", name
+
+
+def _validate_archive_member(member: tarfile.TarInfo, staging: Path, expected_name: str) -> None:
+    """Allow only regular files/directories below the requested remote basename."""
+    name = member.name
+    parts = PurePosixPath(name).parts
+    if (not name or name.startswith("/") or "\\" in name or "\x00" in name
+            or any(part in (".", "..") for part in parts) or not parts or parts[0] != expected_name):
+        raise tarfile.TarError(f"unsafe archive member {name!r}")
+    if member.issym() or member.islnk() or member.isdev() or member.isfifo() or not (member.isreg() or member.isdir()):
+        raise tarfile.TarError(f"unsafe archive member type for {name!r}")
+    root = staging.resolve()
+    destination = (staging / Path(*parts)).resolve()
+    if destination != root and root not in destination.parents:
+        raise tarfile.TarError(f"archive member escapes staging directory: {name!r}")
+
+
+def _extract_member(tf: tarfile.TarFile, member: tarfile.TarInfo, staging: Path, expected_name: str) -> None:
+    _validate_archive_member(member, staging, expected_name)
+    # Python 3.10 has no filter argument on some supported builds. Manual validation
+    # above is mandatory there; newer Pythons additionally apply the data filter.
+    if _tar_filter_kwargs():
+        tf.extract(member, str(staging), **_tar_filter_kwargs())
+    else:
+        tf.extract(member, str(staging))
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def _install_fetched(fetched: Path, local: Path) -> None:
+    """Install a completed download with rollback, never merging into stale files."""
+    backup: Path | None = None
+    moved = False
+    try:
+        if local.exists() or local.is_symlink():
+            backup = local.parent / f".backup-{local.name}-{uuid4().hex}"
+            local.rename(backup)
+            moved = True
+        fetched.rename(local)
+    except BaseException:
+        if moved and backup is not None and not (local.exists() or local.is_symlink()):
+            backup.rename(local)
+        raise
+    if backup is not None:
+        with contextlib.suppress(OSError):
+            _remove_path(backup)
 
 
 def _local_shell(cmd: str) -> str | list[str]:
@@ -66,7 +138,7 @@ class LocalTarget:
         shell = _local_shell(cmd)
         proc = subprocess.run(shell, shell=isinstance(shell, str), capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=timeout, input=input, env=dict(os.environ, PYTHONUTF8="1"),
-                              creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
         return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
     def stream(self, cmd: str, on_line: Callable[[str], None], *, input: str | None = None) -> int:
@@ -74,7 +146,7 @@ class LocalTarget:
         proc = subprocess.Popen(shell, shell=isinstance(shell, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.PIPE if input else None, text=True, encoding="utf-8", errors="replace",
                                 env=dict(os.environ, PYTHONUTF8="1"),
-                                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
         if input and proc.stdin:
             proc.stdin.write(input)
             proc.stdin.close()
@@ -116,7 +188,7 @@ class SSHTarget:
             "ssh",
             "-p", str(self.spec.port),
             "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "StrictHostKeyChecking=yes" if self.spec.strict_host_key else "StrictHostKeyChecking=accept-new",
             "-o", f"ConnectTimeout={self.connect_timeout}",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=6",
@@ -145,92 +217,190 @@ class SSHTarget:
             return RunResult(124, "", f"timed out after {timeout}s")
         return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
-    def stream(self, cmd: str, on_line: Callable[[str], None], *, input: str | None = None) -> int:
+    def stream(self, cmd: str, on_line: Callable[[str], None], *, input: str | None = None,
+               timeout: float | None = None) -> int:
         proc = subprocess.Popen(
             self._base() + [self._wrap(cmd)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace"
+            text=True, encoding="utf-8", errors="replace", start_new_session=True,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        if input:
-            proc.stdin.write(input)
-        proc.stdin.close()
-        for line in proc.stdout:
-            on_line(line.rstrip("\n"))
-        return proc.wait()
+        errors: list[BaseException] = []
 
-    def put(self, local: str | Path, remote: str) -> None:
-        """Copy a file or directory to ``remote`` (the destination path itself)."""
+        def read_output() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    on_line(line.rstrip("\n"))
+            except BaseException as exc:  # noqa: BLE001 - propagate callback/reader errors to the caller
+                errors.append(exc)
+                _kill_process_group(proc)
+
+        def write_input() -> None:
+            assert proc.stdin is not None
+            try:
+                if input:
+                    proc.stdin.write(input)
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                # The remote may close stdin after producing its result; wait() reports
+                # the actual exit status in that case.
+                pass
+
+        reader = threading.Thread(target=read_output, daemon=True, name="ssh-stream-reader")
+        writer = threading.Thread(target=write_input, daemon=True, name="ssh-stream-writer")
+        reader.start()
+        writer.start()
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdout.close()
+            reader.join(timeout=5)
+            writer.join(timeout=5)
+            raise TimeoutError(f"ssh stream timed out after {timeout}s") from None
+        reader.join(timeout=5)
+        writer.join(timeout=5)
+        if reader.is_alive() or writer.is_alive():
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdout.close()
+                proc.stdin.close()
+            reader.join(timeout=1)
+            writer.join(timeout=1)
+        if errors:
+            raise errors[0]
+        if reader.is_alive() or writer.is_alive():
+            raise RuntimeError("ssh stream did not drain its input/output threads")
+        return code
+
+    def put(self, local: str | Path, remote: str, *, timeout: float | None = None) -> None:
+        """Copy a file or directory to ``remote`` with a cancellable deadline."""
         local = Path(local)
-        dest = remote.rstrip("/")
-        parent = dest.rsplit("/", 1)[0] if "/" in dest else "."
-        name = dest.rsplit("/", 1)[-1]
+        _dest, parent, name = _remote_location(remote)
         cmd = f"mkdir -p -- {_q(parent)} && tar xzf - -C {_q(parent)}"
-        proc = subprocess.Popen(self._base() + [self._wrap(cmd)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            self._base() + [self._wrap(cmd)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
         assert proc.stdin is not None and proc.stderr is not None
         err, drain = _drain(proc.stderr)
+        timed_out = threading.Event()
+        timer = _start_timeout_timer(proc, timeout, timed_out)
         try:
-            with tarfile.open(fileobj=proc.stdin, mode="w|gz") as tf:
-                tf.add(str(local), arcname=name, filter=_skip_junk)
-        except BrokenPipeError:
-            pass  # the remote side stopped reading; its error output below says why
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
+            try:
+                with tarfile.open(fileobj=proc.stdin, mode="w|gz") as tf:
+                    tf.add(str(local), arcname=name, filter=_skip_junk)
+            except BrokenPipeError:
+                pass  # the remote side stopped reading; its error output below says why
+            except BaseException:
+                _kill_process_group(proc)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                raise
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.close()
+            code = proc.wait()
         finally:
-            with contextlib.suppress(OSError, ValueError):
-                proc.stdin.close()
-        code = proc.wait()
+            if timer is not None:
+                timer.cancel()
         drain.join(timeout=30)
+        if timed_out.is_set():
+            raise TimeoutError(f"upload to {self.label}:{remote} timed out after {timeout}s") from None
         if code != 0:
             raise RuntimeError(f"upload to {self.label}:{remote} failed (exit {code}): {_tail(err)}")
 
-    def get(self, remote: str, local: str | Path) -> None:
-        """Copy remote file/dir ``remote`` to the local path ``local``."""
+    def get(self, remote: str, local: str | Path, *, timeout: float | None = None) -> None:
+        """Copy a remote file/dir through a validated, staged, cancellable archive."""
         local = Path(local)
-        src = remote.rstrip("/")
-        parent = src.rsplit("/", 1)[0] if "/" in src else "."
-        name = src.rsplit("/", 1)[-1]
+        if not str(local) or local.name in ("", ".", ".."):
+            raise ValueError(f"unsafe local destination {str(local)!r}")
+        _src, parent, name = _remote_location(remote)
         cmd = f"tar czf - -C {_q(parent)} -- {_q(name)}"
         local.parent.mkdir(parents=True, exist_ok=True)
-        staging = local.parent / f".incoming-{name}-{os.getpid()}-{threading.get_ident()}"
-        if staging.exists():
-            shutil.rmtree(staging)
-        staging.mkdir()
-        proc = subprocess.Popen(self._base() + [self._wrap(cmd)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdout is not None and proc.stderr is not None
-        err, drain = _drain(proc.stderr)
-        read_error: Exception | None = None
+        staging = Path(tempfile.mkdtemp(prefix=f".incoming-{name}-", dir=local.parent))
+        proc: subprocess.Popen | None = None
+        timer: threading.Timer | None = None
+        timed_out = threading.Event()
         try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tf:
-                tf.extractall(staging, **_tar_filter_kwargs())
-        except (tarfile.TarError, OSError, EOFError) as exc:
-            read_error = exc  # usually an empty stream because the remote tar failed; its error output says why
+            proc = subprocess.Popen(
+                self._base() + [self._wrap(cmd)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            err, drain = _drain(proc.stderr)
+            timer = _start_timeout_timer(proc, timeout, timed_out)
+            read_error: Exception | None = None
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tf:
+                    for member in tf:
+                        _extract_member(tf, member, staging, name)
+            except (tarfile.TarError, OSError, EOFError) as exc:
+                read_error = exc  # usually an empty stream because the remote tar failed
+                _kill_process_group(proc)
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdout.read()
+            code = proc.wait()
+            drain.join(timeout=30)
+            if timed_out.is_set():
+                raise TimeoutError(f"download of {self.label}:{remote} timed out after {timeout}s") from None
+            if code != 0 or read_error is not None:
+                why = _tail(err) if code != 0 else f"{type(read_error).__name__}: {read_error}"
+                raise RuntimeError(f"download of {self.label}:{remote} failed (exit {code}): {why}")
+            fetched = staging / name
+            if not fetched.exists() and not fetched.is_symlink():
+                raise RuntimeError(f"download of {self.label}:{remote} failed: archive did not contain {name!r}")
+            root = staging.resolve()
+            if root not in fetched.resolve().parents:
+                raise RuntimeError(f"download of {self.label}:{remote} failed: fetched path escapes staging")
+            _install_fetched(fetched, local)
         finally:
-            with contextlib.suppress(OSError, ValueError):
-                proc.stdout.read()
-        code = proc.wait()
-        drain.join(timeout=30)
-        if code != 0 or read_error is not None:
+            if timer is not None:
+                timer.cancel()
+            if proc is not None and proc.poll() is None:
+                _kill_process_group(proc)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
             shutil.rmtree(staging, ignore_errors=True)
-            why = _tail(err) if code != 0 else f"{type(read_error).__name__}: {read_error}"
-            raise RuntimeError(f"download of {self.label}:{remote} failed (exit {code}): {why}")
-        fetched = staging / name
-        if local.exists() and local.is_dir() and fetched.is_dir():
-            shutil.copytree(fetched, local, dirs_exist_ok=True)
-        else:
-            if local.exists() and local.is_dir():
-                shutil.rmtree(local)
-            elif local.exists():
-                local.unlink()
-            shutil.move(str(fetched), str(local))
-        shutil.rmtree(staging, ignore_errors=True)
 
-    def test(self) -> RunResult:
-        return self.run("echo brewery-ok && uname -sm", timeout=self.connect_timeout + 15)
+    def test(self, *, timeout: float | None = None) -> RunResult:
+        limit = self.connect_timeout + 15
+        return self.run("echo brewery-ok && uname -sm", timeout=limit if timeout is None else min(timeout, limit))
 
     def to_dict(self) -> dict:
         return {"kind": "ssh", "label": self.label, **self.spec.to_dict()}
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill the SSH client's whole local process group, not just its parent process."""
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+def _start_timeout_timer(proc: subprocess.Popen, timeout: float | None, timed_out: threading.Event) -> threading.Timer | None:
+    if timeout is None:
+        return None
+
+    def expire() -> None:
+        if proc.poll() is None:
+            timed_out.set()
+            _kill_process_group(proc)
+
+    timer = threading.Timer(max(0.0, float(timeout)), expire)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def _drain(stream) -> tuple[list[bytes], threading.Thread]:
@@ -263,13 +433,22 @@ def _skip_junk(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
 
 
 def target_from_dict(data: dict) -> LocalTarget | SSHTarget:
-    if data.get("kind") == "ssh":
+    kind = data.get("kind")
+    if kind == "ssh":
         spec = SSHSpec(
             host=data["host"], user=data.get("user", "root"), port=int(data.get("port", 22)), key=data.get("key"),
             options=list(data.get("options", [])), provider=data.get("provider"),
         )
         return SSHTarget(spec)
-    return LocalTarget(data.get("label", "this computer"))
+    if kind == "rental":
+        # A rental is an SSH box under a spending cap; restoring it must not fall back
+        # to a local target, or the job would train on the laptop instead of the pod.
+        from brewery_ai.remote.rental import rental_from_dict
+
+        return rental_from_dict(data)
+    if kind in (None, "local"):
+        return LocalTarget(data.get("label", "this computer"))
+    raise ValueError(f"unknown target kind {kind!r}")
 
 
 def python_executable() -> str:

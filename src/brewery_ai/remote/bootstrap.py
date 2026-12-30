@@ -16,11 +16,14 @@ import hashlib
 import json
 import re
 import shlex
+import sys
+from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import brewery_ai
+from brewery_ai import about
 from brewery_ai.remote.target import LocalTarget, SSHTarget
 
 BASE_REQUIREMENTS = [
@@ -132,6 +135,20 @@ def _torch_index(cuda_driver: str | None) -> str | None:
     return "https://download.pytorch.org/whl/cu126"
 
 
+def local_torch_index(report: dict[str, Any]) -> str | None:
+    """Wheel index for installing PyTorch on this computer, or None for the default PyPI wheels.
+
+    PyPI's Windows wheels are CPU-only, so an NVIDIA GPU there always needs a CUDA index.
+    """
+    if not any(g.get("vendor") == "nvidia" for g in report.get("gpus") or []):
+        return None
+    driver = report.get("cuda_driver_version")
+    index = _torch_index(driver) if driver else None
+    if index is None and sys.platform == "win32":
+        return "https://download.pytorch.org/whl/cu128"
+    return index
+
+
 def prepare_remote(target: SSHTarget, requirements: list[str], say: Callable[[str], None] = print) -> dict[str, Any]:
     """Make an SSH machine ready for training. Safe to run again (idempotent)."""
     say(f"Connecting to {target.label} ...")
@@ -197,7 +214,7 @@ def check_local_worker(requirements: list[str]) -> dict[str, Any]:
     }
     wanted = ["torch"] + [_req_name(r) for r in requirements]
     missing = sorted({w for w in wanted if w in names and importlib.util.find_spec(names[w]) is None})
-    return {"missing": missing, "install_command": f"pip install 'brewery-ai[train]'" + (" diffusers pillow" if "diffusers" in missing else "")}
+    return {"missing": missing, "install_command": f"pip install '{about.INSTALL_TRAIN}'" + (" diffusers pillow" if "diffusers" in missing else "")}
 
 
 def local_target() -> LocalTarget:

@@ -6,10 +6,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from PIL import Image
+from test_ssh_target import fake_ssh  # noqa: F401 - fixture
 
 from brewery_ai.ui.gallery import Gallery
-
-from test_ssh_target import fake_ssh  # noqa: F401 - fixture
 
 
 def _make_sets(root: Path, steps=(0, 250, 500), prompts=("sks dog on a sofa", "sks dog on a beach")):
@@ -27,7 +26,7 @@ def _make_sets(root: Path, steps=(0, 250, 500), prompts=("sks dog on a sofa", "s
 
 def _get(url: str, path: str = "", host: str | None = None) -> tuple[int, bytes, str]:
     u = urlparse(url)
-    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    conn = http.client.HTTPConnection(u.hostname or "127.0.0.1", u.port, timeout=10)
     conn.request("GET", u.path + path, headers={"Host": host or f"{u.hostname}:{u.port}"})
     res = conn.getresponse()
     return res.status, res.read(), res.getheader("Content-Type") or ""

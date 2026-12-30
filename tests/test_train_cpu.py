@@ -1,6 +1,7 @@
 """Tiny end-to-end training runs on CPU (slow-ish, ~1-2 minutes)."""
 
 import json
+import os
 
 import pytest
 
@@ -60,7 +61,7 @@ def test_regime_cpt_sft_dpo(tmp_path, tiny_model):
     j3 = stage(tmp_path, tiny_model, "s3", "dpo", pref, init={"job_id": "s2", "kind": "adapter"}, over={"learning_rate": 1e-4}, stage_no=3)
     assert run_chain([j1, j2, j3]) == 0
     s3 = status(j3)
-    assert s3["state"] == "completed" and s3["init_from"].endswith("s2/merged") and s3["data"]["pairs"] == 12
+    assert s3["state"] == "completed" and s3["init_from"].replace(os.sep, "/").endswith("s2/merged") and s3["data"]["pairs"] == 12  # status.json stores native paths
     assert (tmp_path / "s1/merged/config.json").exists() and (tmp_path / "s2/merged/config.json").exists()
 
 
@@ -76,6 +77,19 @@ def test_failure_is_reported(tmp_path, tiny_model):
     assert run(bad) == 1
     st = status(bad)
     assert st["state"] == "failed" and st["error_kind"] == "data"
+
+
+def test_deterministic_runs_are_bitwise_identical(tmp_path, tiny_model):
+    import hashlib
+
+    from brewery_ai.train.runner import run
+
+    def one(name):
+        j = stage(tmp_path, tiny_model, name, "sft", SFT, over={"learning_rate": 1e-3, "deterministic": True, "max_steps": 3})
+        assert run(j) == 0 and status(j)["state"] == "completed"
+        return hashlib.sha256((j.parent / "final/adapter_model.safetensors").read_bytes()).hexdigest()
+
+    assert one("det-a") == one("det-b")
 
 
 def test_later_stage_can_be_tested_and_exported_from_its_run_folder(tmp_path, tiny_model, monkeypatch):
@@ -100,6 +114,7 @@ def test_repaired_token_rows_travel_inside_the_adapter(tmp_path):
     import types
 
     import torch
+    pytest.importorskip("peft")
     from peft import PeftModel
     from transformers import LlamaConfig, LlamaForCausalLM
 

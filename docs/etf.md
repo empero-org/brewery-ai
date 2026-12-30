@@ -25,6 +25,8 @@ The machine-readable definition is [`src/brewery_ai/etf/etf.schema.json`](../src
 | **text** | `text` | raw documents: CPT (also usable in SFT as full-loss text) |
 | **completion** | `completion` (+ optional `prompt`) | raw prompt → continuation without a chat template (base models, code completion, formats) |
 | **image** | `image` | text-to-image LoRA training (image + caption) |
+| **embedding** | `anchor` + `positive` (+ optional `negative`) | contrastive embedding training |
+| **image_edit** | `source_image` + `instruction` + `target_image` | image-editing LoRA training |
 
 A record with more than one defining field is invalid.
 
@@ -137,8 +139,8 @@ the model sees at inference time. Empty reasoning blocks that templates insert a
 ```
 
 `chosen` and `rejected` are continuations of `messages`: a string, an assistant message, or a list of messages (e.g. an
-answer that uses tools). For SFT, Brewery trains on `messages` + `chosen`; for DPO, on the pair. `label` (bool) is
-reserved for unpaired preference methods.
+answer that uses tools). For SFT, Brewery trains on `messages` + `chosen`; for DPO, on the pair. For KTO, a trace
+without a pair carries `label` instead: `true` (or `1`) if the answer is desirable, `false` (or `0`) if not.
 
 ## Text documents (CPT)
 
@@ -167,6 +169,19 @@ No chat template is applied; the loss covers the completion (plus an end-of-text
 - `image`: path relative to the `.jsonl`, absolute path, or URL.
 - `caption` (or several `captions`: one is chosen at random per training step).
 - `references`: condition images (reserved for edit training).
+
+## Curation and active selection
+
+`brewery etf dedupe`, `filter`, and `quality` clean a dataset. `brewery etf select FILE`
+adds active selection: it dedupes/filters, scores records by quality, optionally adds a
+student-loss signal (`--losses losses.json`, higher = harder/more useful), penalizes
+overlap with already-selected records, and keeps the best `--top-k` or `--keep-fraction`.
+The selected file is written next to the input by default, and a JSON manifest records
+the policy, selected indices, score summary, and input SHA-256.
+
+```bash
+brewery etf select data.jsonl --top-k 500 --losses losses.json --out data.selected.jsonl
+```
 
 ## Validation
 

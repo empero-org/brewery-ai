@@ -110,18 +110,22 @@ def make_backend(cfg: BackendSettings) -> Backend:
     key = get_api_key(cfg)
     capability = capability_for(cfg.model, cfg.capability)
     provider = cfg.provider or (preset.provider if preset else "openai")
+    backend: Backend
     if provider == "anthropic":
         if not key:
             raise BackendError("no Anthropic API key found; run `brewery setup` or set ANTHROPIC_API_KEY")
-        return AnthropicBackend(cfg.model, key, effort=cfg.effort, max_tokens=cfg.max_tokens, base_url=cfg.base_url, capability=capability)
-    base_url = cfg.base_url or (preset.base_url if preset else None)
-    if preset and preset.needs_key and not key:
-        raise BackendError(f"no API key for {preset.label}; run `brewery setup` or set {preset.key_env}")
-    headers = {"HTTP-Referer": "https://empero.org", "X-Title": "Brewery by Empero"} if cfg.preset == "openrouter" else None
-    return OpenAICompatBackend(
-        cfg.model, key, base_url, capability=capability, temperature=cfg.temperature, max_tokens=cfg.max_tokens,
-        tool_mode=cfg.tool_mode, extra_headers=headers,
-    )
+        backend = AnthropicBackend(cfg.model, key, effort=cfg.effort, max_tokens=cfg.max_tokens, base_url=cfg.base_url, capability=capability)
+    else:
+        base_url = cfg.base_url or (preset.base_url if preset else None)
+        if preset and preset.needs_key and not key:
+            raise BackendError(f"no API key for {preset.label}; run `brewery setup` or set {preset.key_env}")
+        headers = {"HTTP-Referer": "https://empero.org", "X-Title": "Brewery by Empero"} if cfg.preset == "openrouter" else None
+        backend = OpenAICompatBackend(
+            cfg.model, key, base_url, capability=capability, temperature=cfg.temperature, max_tokens=cfg.max_tokens,
+            tool_mode=cfg.tool_mode, extra_headers=headers,
+        )
+    backend.context_budget_tokens = cfg.context_budget_tokens
+    return backend
 
 
 def describe(cfg: BackendSettings) -> dict[str, Any]:

@@ -1,0 +1,57 @@
+family: quark
+display_name: Quark 150M
+vendor: Empero
+modality: text
+primary_category: text.general
+summary: >-
+  Empero's research-grade 150M hybrid-attention language model: 16 layers alternating sliding-window
+  attention (window 256) with a global-attention layer every fourth, short-conv local mixers, value
+  residuals, and YaRN context scaling up to 1M tokens on the post-trained variants. The architecture
+  ships as remote code in the model repos (QuarkForCausalLM), so this family loads with
+  trust_remote_code instead of a bundled transformers model class.
+license:
+  id: apache-2.0
+  name: Apache License 2.0
+  url: https://www.apache.org/licenses/LICENSE-2.0
+  hub_id: apache-2.0
+requirements:
+  transformers: ">=5.2"
+loading:
+  auto_class: causal_lm
+  attn_implementation: sdpa
+  trust_remote_code: true
+  disable_generation_cache: true  # remote-code cached generation can produce wrong continuations with LoRA
+  gradient_checkpointing: false  # the remote-code architecture does not implement checkpointing; autofit sizes the batch without it
+chat_format:
+  assistant_header: "[ASSISTANT]\n"
+  turn_end: ["[/ASSISTANT]"]
+  reasoning: native
+  reasoning_field: reasoning_content
+  tools: native
+  tool_args: dict
+  thinking_flag: enable_thinking
+stop_tokens: ["<|endoftext|>", "[/ASSISTANT]"]
+lora_targets:
+  default: [q_proj, kv_proj, o_proj, w_gate_up, w_down]
+  attention: [q_proj, kv_proj, o_proj]
+  mlp: [w_gate_up, w_down]
+sampling:
+  default: {temperature: 0.7, top_p: 0.8, top_k: 20}
+notes:
+  - "trust_remote_code: loading executes modeling_quark.py from the model repo, so only point this family at repos you trust - the empero-ai Quark repos are Empero's own. The flag is declared per-family here and never enabled implicitly."
+  - "Research artifact: the Quark cards state these models are for research on small language models, not products, and their safety has not been evaluated. Do not deploy without your own evaluation and safeguards."
+  - "k and v are fused into kv_proj; the MLP is a single w_gate_up projection; the short-conv mixers (in_proj/out_proj) are deliberately left out of the LoRA presets."
+  - "eos covers <|endoftext|>, [/ASSISTANT] and [/TOOL_CALL]; pad is <|pad|>. Verified end-to-end (load, LoRA SFT, generation) on an RTX 5070 Ti laptop GPU with transformers 5.17."
+  - "No gradient checkpointing (declared in loading): Brewery sizes the micro-batch for the larger no-checkpointing activations, so a 1024-token SFT step fits a 12 GB laptop GPU without spilling into system memory."
+variants:
+  - {id: empero-ai/Quark-150M-128K-Base, label: Quark 128K Base, kind: base, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32896, context: 131072, tied_embeddings: true, recommended: true,
+     notes: ["~506B pretraining tokens; the recommended starting point for training experiments."]}
+  - {id: empero-ai/Quark-150M-32K-Base, label: Quark 32K Base, kind: base, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32768, context: 32768, tied_embeddings: true}
+  - {id: empero-ai/Quark-150M-32K-Raw, label: Quark 32K Raw, kind: base, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32768, context: 4096, tied_embeddings: true,
+     notes: ["Raw pretraining checkpoint at 4K context - the cheapest target for a quick training run."]}
+  - {id: empero-ai/Quark-150M-128K-Zero, label: Quark 128K Zero, kind: thinking, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32896, context: 131072, tied_embeddings: true,
+     notes: ["GRPO RL trained directly from 128K-Base with no SFT stage; answers in the chat format and can think first in a [MONOLOGUE], plus tool calls."]}
+  - {id: empero-ai/Quark-150M-1M-SFT, label: Quark 1M SFT, kind: instruct, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32896, context: 1048576, tied_embeddings: true,
+     notes: ["Supervised fine-tune with YaRN context scaling to 1M tokens."]}
+  - {id: empero-ai/Quark-150M-1M-RL, label: Quark 1M RL, kind: instruct, params_b: 0.165, layers: 16, hidden: 768, intermediate: 2048, heads: 12, kv_heads: 4, head_dim: 64, vocab: 32896, context: 1048576, tied_embeddings: true,
+     notes: ["RL post-trained with YaRN context scaling to 1M tokens."]}

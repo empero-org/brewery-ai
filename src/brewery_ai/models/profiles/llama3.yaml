@@ -2,6 +2,7 @@ family: llama3
 display_name: Llama 3.x
 vendor: Meta
 modality: text
+primary_category: text.general
 summary: >-
   Meta's Llama 3.1 / 3.2 / 3.3 text models. Very widely supported by tools and
   runtimes. Repos are gated: accept Meta's license on Hugging Face first.

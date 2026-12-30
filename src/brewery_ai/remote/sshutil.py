@@ -54,6 +54,7 @@ class SSHSpec:
     port: int = 22
     key: str | None = None
     options: list[str] = field(default_factory=list)
+    strict_host_key: bool = False  # True: refuse an unknown host key instead of trusting it on first use
     provider: str | None = None
 
     @property
@@ -80,7 +81,7 @@ def check_option(option: str) -> str:
             value = value[1:-1]
         ok = value == "/dev/null" or Path(value).expanduser().resolve().is_relative_to((Path.home() / ".ssh").resolve())
     else:
-        ok = re.fullmatch(rule, value) is not None
+        ok = rule is not None and re.fullmatch(rule, value) is not None
     if not ok:
         raise SSHParseError(f"the value of SSH option {key!r} is not allowed: {value!r}")
     return f"{key}={value}"

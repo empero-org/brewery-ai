@@ -502,7 +502,7 @@ def generate_synthetic_data(ctx: ToolContext, args: dict[str, Any]) -> Any:
         saved["n"] += len(batch)
         _register(ctx, name, path, "trace", existing + saved["n"], origin, synthetic=True)
 
-    speed = {"effort": args.get("effort") or ("off" if args["mode"] == "transform" else "low"), "workers": args.get("parallel")}
+    speed: dict[str, Any] = {"effort": args.get("effort") or ("off" if args["mode"] == "transform" else "low"), "workers": args.get("parallel")}
     with ctx.ui.activity("Brewing synthetic examples") as act:
         say = getattr(act, "update", lambda m: None)
         if args["mode"] == "transform":
@@ -528,6 +528,77 @@ def generate_synthetic_data(ctx: ToolContext, args: dict[str, Any]) -> Any:
     if not new:
         raise ToolError(f"no usable examples were produced ({report})")
     return {"dataset": name, "added": saved["n"], "total": existing + saved["n"], "report": report, "samples": [_short_record(r) for r in new[:2]]}
+
+
+def _prompt_from_record(rec: dict[str, Any]) -> str:
+    """The seed prompt of a source record: its last user turn, or a 'prompt' field."""
+    if rec.get("prompt"):
+        return str(rec["prompt"])
+    users = [content_text(m.get("content")) for m in rec.get("messages", []) if m.get("role") == "user"]
+    return users[-1] if users else ""
+
+
+def _distill_prompts(ctx: ToolContext, args: dict[str, Any]) -> list[str]:
+    if args.get("prompts"):
+        return [str(p).strip() for p in args["prompts"] if str(p).strip()]
+    src = args.get("source_dataset")
+    if src:
+        path = ctx.project.data_dir / f"{prepare.check_name(src)}.jsonl"
+        if not path.exists():
+            raise ToolError(f"no dataset named {src!r} to distill from")
+        return [p for p in (_prompt_from_record(r) for r in read_records(path)) if p]
+    return []
+
+
+@tool(
+    "distill",
+    """Distillation: a TEACHER model answers your prompts and those answers become an SFT dataset the student trains
+on - "a bigger model teaches a smaller one" without hosting the teacher here. Give either `prompts` (strings) or
+`source_dataset` (a dataset of prompts to expand); `teacher_note` steers the teacher (persona / style / expertise).
+Uses your API credit (confirms first). Then: build_training_set + propose_training_config(objective='sft',
+training_set=<name>).""",
+    {
+        "name": {"type": "string"},
+        "prompts": {"type": "array", "items": {"type": "string"}},
+        "source_dataset": {"type": "string", "description": "an existing dataset whose prompts seed the teacher"},
+        "teacher_note": {"type": "string", "description": "system prompt steered at the teacher"},
+        "max_tokens": {"type": "integer"},
+        "effort": {"type": "string", "enum": ["off", "low", "medium", "high"]},
+    },
+    ["name"],
+)
+def distill(ctx: ToolContext, args: dict[str, Any]) -> Any:
+    name = prepare.check_name(args["name"])
+    prompts = _distill_prompts(ctx, args)[:500]
+    if not prompts:
+        raise ToolError("give a non-empty 'prompts' list or a 'source_dataset' that has prompts")
+    s = ctx.project.state
+    if not s.synthetic_terms_ack:
+        ctx.ui.info(SYNTH_NOTICE.format(model=ctx.backend.label), title="Before distilling", style="warning")
+        ctx.confirm_or_raise("Have the AI model answer these prompts to build training data?")
+        s.synthetic_terms_ack = True
+        ctx.project.save()
+    if len(prompts) > 20:
+        ctx.confirm_or_raise(f"Distill {len(prompts)} prompts? That is about {len(prompts)} requests to {ctx.backend.label} (this uses your API credit).")
+    system = args.get("teacher_note") or "You are a helpful expert. Answer the user's prompt clearly and completely."
+    path = ctx.project.data_dir / f"{name}.jsonl"
+    existing = len(read_records(path)) if path.exists() else 0
+    records: list[dict[str, Any]] = []
+    with ctx.ui.activity("Distilling teacher answers") as act:
+        say = getattr(act, "update", lambda m: None)
+        for i, p in enumerate(prompts):
+            say(f"answering {i + 1}/{len(prompts)}")
+            answer = (ctx.backend.complete(system, p, max_tokens=int(args.get("max_tokens") or 2000), effort=args.get("effort") or "low") or "").strip()
+            if not answer:
+                continue
+            rec, _issues = normalize_record({"messages": [{"role": "user", "content": p}, {"role": "assistant", "content": answer}]})
+            if rec is not None:
+                records.append(rec)
+    if not records:
+        raise ToolError("the teacher produced no usable answers")
+    append_records(path, records)
+    _register(ctx, name, path, "trace", existing + len(records), {"type": "distillation", "teacher": ctx.backend.label, "prompts": len(prompts)}, synthetic=True)
+    return {"dataset": name, "added": len(records), "total": existing + len(records), "samples": [_short_record(r) for r in records[:2]], "next": f"build_training_set from '{name}', then propose_training_config(objective='sft', training_set=...)"}
 
 
 @tool(
@@ -567,8 +638,8 @@ def _downscaled(path: Path, max_side: int = 1024) -> bytes:
     from PIL import Image
 
     with Image.open(path) as im:
-        im = im.convert("RGB")
-        im.thumbnail((max_side, max_side))
+        img = im.convert("RGB")
+        img.thumbnail((max_side, max_side))
         buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=88)
+        img.save(buf, format="JPEG", quality=88)
         return buf.getvalue()

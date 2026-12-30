@@ -14,9 +14,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Method = Literal["lora", "qlora", "full"]
-Objective = Literal["sft", "cpt", "dpo"]
-Modality = Literal["text", "image"]
-OBJECTIVES = ("sft", "cpt", "dpo")
+Objective = Literal["sft", "cpt", "dpo", "kto", "orpo", "rm", "grpo"]
+Modality = Literal["text", "image", "embedding"]
+OBJECTIVES = ("sft", "cpt", "dpo", "kto", "orpo", "rm", "grpo")
 
 
 class Range(BaseModel):
@@ -72,7 +72,7 @@ class MethodGuidelines(BaseModel):
     default_scheduler: str | None = None
     notes: list[str] = Field(default_factory=list)
 
-    def merged(self, override: "MethodGuidelines | dict[str, Any] | None") -> "MethodGuidelines":
+    def merged(self, override: MethodGuidelines | dict[str, Any] | None) -> MethodGuidelines:
         if override is None:
             return self
         data = override if isinstance(override, dict) else override.model_dump(exclude_unset=True)
@@ -107,7 +107,7 @@ class Guidelines(BaseModel):
             return True
         return objective in self.objectives and any(g.allowed for g in self.objectives[objective].values()) if objective in self.objectives else False
 
-    def merged(self, override: dict[str, Any] | None) -> "Guidelines":
+    def merged(self, override: dict[str, Any] | None) -> Guidelines:
         if not override:
             return self
         objectives = {obj: dict(methods) for obj, methods in self.objectives.items()}
@@ -146,7 +146,7 @@ class Variant(BaseModel):
 
     id: str
     label: str
-    kind: Literal["instruct", "base", "thinking", "image"] = "instruct"
+    kind: Literal["instruct", "base", "thinking", "image", "embedding"] = "instruct"
     params_b: float
     active_params_b: float | None = None
     layers: int | None = None
@@ -166,7 +166,9 @@ class Variant(BaseModel):
     vae_params_b: float | None = None
     gated: bool = False
     recommended: bool = False
+    version: str | None = None  # versioned checkpoint id (e.g. "profile:base@1.0.0")
     publisher: str | None = None
+    published_in: dict[str, Any] | None = None  # durable back-reference to a Hub publication
     license: LicenseInfo | None = None
     min_transformers: str | None = None
     fix_untrained_tokens: bool = False
@@ -191,6 +193,7 @@ class ModelProfile(BaseModel):
     display_name: str
     vendor: str
     modality: Modality = "text"
+    primary_category: str = ""  # machine-readable discovery category
     summary: str = ""
     license: LicenseInfo
     requirements: dict[str, Any] = Field(default_factory=dict)
@@ -205,7 +208,7 @@ class ModelProfile(BaseModel):
     variants: list[Variant]
 
     @model_validator(mode="after")
-    def _check(self) -> "ModelProfile":
+    def _check(self) -> ModelProfile:
         if self.modality == "text" and not self.chat_format:
             raise ValueError(f"text family {self.family} needs a chat_format")
         if "default" not in self.lora_targets:

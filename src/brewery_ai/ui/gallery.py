@@ -21,13 +21,14 @@ from urllib.parse import unquote, urlparse
 
 from brewery_ai.project import Project
 from brewery_ai.remote.target import target_from_dict
+from brewery_ai.train.status import read_status
 
 SYNC_EVERY_S = 20
 IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp")
-_galleries: dict[str, "Gallery"] = {}
+_galleries: dict[str, Gallery] = {}
 
 
-def get_gallery(project: Project) -> "Gallery":
+def get_gallery(project: Project) -> Gallery:
     """The project's gallery, started on first use (it lives as long as this Brewery session)."""
     key = str(project.root.resolve())
     if key not in _galleries:
@@ -95,7 +96,7 @@ class Gallery:
         self.sync(record)
         index = _read_json(samples / "index.json") or {}
         remote = self._remote.get(job_id) or {}
-        status = remote.get("status") or _read_json(run_dir / "status.json") or {}
+        status = remote.get("status") or read_status(run_dir) or {}
         if "checkpoints" in remote:
             checkpoints = set(remote["checkpoints"])
         else:
@@ -131,7 +132,7 @@ class Gallery:
     def sync(self, record: dict[str, Any]) -> None:
         """Copy new preview sets of a remote run to this computer (rate-limited; never raises)."""
         spec = record.get("target_spec") or {}
-        if spec.get("kind") != "ssh" or not record.get("remote_run_dir"):
+        if spec.get("kind") not in ("ssh", "rental") or not record.get("remote_run_dir"):
             return
         job_id = record["job_id"]
         lock = self._locks.setdefault(job_id, threading.Lock())
@@ -192,6 +193,7 @@ def _read_json_yaml(path: Path) -> dict[str, Any] | None:
 def _make_handler(gallery: Gallery):
     class Handler(BaseHTTPRequestHandler):
         server_version = "BreweryGallery/1"
+        timeout = 30  # a slow client may not hold a connection open forever
 
         def log_message(self, format: str, *args: Any) -> None:  # keep the terminal clean
             pass
@@ -211,7 +213,7 @@ def _make_handler(gallery: Gallery):
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
-            port = self.server.server_address[1]
+            port = self.server.server_address[1]  # type: ignore[index]
             if (self.headers.get("Host") or "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 return self._send(403, b"forbidden", "text/plain")  # blocks DNS-rebinding pages
             path = urlparse(self.path).path

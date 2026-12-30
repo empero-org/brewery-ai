@@ -31,6 +31,9 @@ def main() -> None:
         "chat template and picks the smallest power of two that fits ~90% of the examples (at least 512, at most the model's",
         "context window from the tables below). 2048 is only the fallback when no measurement is available.",
         "",
+        "**Objectives**: text families list every objective their guidelines allow (sft, cpt, dpo, kto, orpo, rm, grpo -",
+        "see [objectives.md](objectives.md)); image families train with sft LoRA; embedding families use a contrastive objective.",
+        "",
     ]
     for fam in families():
         lines += [f"## {fam.display_name}", "", fam.summary.strip(), "", f"Licence: [{fam.license.name}]({fam.license.url})", ""]
@@ -47,7 +50,10 @@ def main() -> None:
                 notes.append(v.publisher)
             lines.append(f"| `{v.id}` | {v.kind} | {params} | {v.context or '–'} | {m.license.id} | {', '.join(notes)} |")
         sample = get_model(fam.variants[0].id)
-        objectives = ("sft",) if fam.modality == "image" else ("sft", "cpt", "dpo")
+        if fam.modality == "embedding":
+            objectives = ("embedding",)
+        else:
+            objectives = tuple(o for o in ("sft", "cpt", "dpo", "kto", "orpo", "rm", "grpo") if sample.guidelines.objective_allowed(o))
         lines += ["", "Guidelines (first variant; individual variants may override):", ""]
         lines += ["| Objective | Method | Learning rate | Rank | Epochs / steps | Effective batch | Extra |", "|---|---|---|---|---|---|---|"]
         for obj in objectives:
@@ -65,7 +71,7 @@ def main() -> None:
                     r = g.max_seq_len
                     rec = f", rec. {r.recommended[0]:g}–{r.recommended[1]:g}" if r.recommended else ""
                     extra.append(f"max_seq_len **auto**{rec}")
-                steps = fmt_range(g.epochs) if fam.modality == "text" else fmt_range(g.max_steps)
+                steps = fmt_range(g.max_steps) if fam.modality == "image" else fmt_range(g.epochs)
                 lines.append(f"| {obj} | {method} | {fmt_range(g.learning_rate)} | {fmt_range(g.rank)} | {steps} | {fmt_range(g.effective_batch)} | {'; '.join(extra)} |")
         if fam.notes:
             lines += ["", "Notes:", ""] + [f"- {n}" for n in fam.notes]

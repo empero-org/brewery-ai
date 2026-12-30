@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 
 @dataclass
@@ -57,7 +58,7 @@ class Message:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Message":
+    def from_dict(cls, d: dict[str, Any]) -> Message:
         return cls(
             role=d["role"],
             parts=list(d.get("parts") or []),
@@ -85,6 +86,15 @@ TextCallback = Callable[[str], None]
 class BackendError(RuntimeError):
     """A problem talking to the LLM provider, phrased for humans."""
 
+class ContextOverflowError(BackendError):
+    """The request was longer than the model's context window.
+
+    A local server (llama.cpp, Ollama) usually has a much smaller window than a
+    hosted one, and the guided session's system prompt alone can take several
+    thousand tokens. When the request no longer fits, the caller compacts the
+    history and tries again instead of ending the session.
+    """
+
 
 class Backend(ABC):
     provider: str = "base"
@@ -92,6 +102,10 @@ class Backend(ABC):
     def __init__(self, model: str, capability: str = "medium"):
         self.model = model
         self.capability = capability
+        # The model's context window in tokens, when it is known. Local servers
+        # have a small fixed window; the agent uses this to keep the history short
+        # enough instead of discovering the limit by being rejected.
+        self.context_budget_tokens: int | None = None
 
     @property
     def label(self) -> str:
@@ -184,7 +198,7 @@ def _check_type(name: str, value: Any) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
     if name == "number":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
-    py = _TYPES.get(name)
+    py: Any = _TYPES.get(name)
     return True if py is None else isinstance(value, py)
 
 

@@ -19,7 +19,7 @@ class Phase:
     tools: tuple[str, ...]
 
 
-CORE_TOOLS = ("ask_user", "update_project", "get_project_state", "explain_term")
+CORE_TOOLS = ("ask_user", "update_project", "get_project_state", "explain_term", "show_tutorial")
 
 PHASES: tuple[Phase, ...] = (
     Phase("welcome", "👋 Welcome", "Greet the user briefly and make sure the project has a name.", "you know what the project is called", ()),
@@ -51,7 +51,7 @@ PHASES: tuple[Phase, ...] = (
         "the user opts in — generate synthetic data shaped by their needs. Preview what the model will see, check "
         "statistics, then build a named training set per stage.",
         "a training set exists for each planned stage, with enough good examples",
-        ("search_datasets", "inspect_dataset", "import_dataset", "import_images", "add_examples", "preview_dataset", "dataset_stats", "clean_dataset", "generate_synthetic_data", "caption_images", "build_training_set"),
+        ("search_datasets", "inspect_dataset", "import_dataset", "import_images", "add_examples", "preview_dataset", "dataset_stats", "clean_dataset", "generate_synthetic_data", "distill", "caption_images", "build_training_set"),
     ),
     Phase(
         "config", "⚙️ Recipe",
@@ -74,7 +74,7 @@ PHASES: tuple[Phase, ...] = (
         "the user wanted. To improve it further, collect preferences: generate_candidates from the trained model, let "
         "the user (or an AI judge the user reviews) pick the better answers with review_candidates, then run a DPO stage.",
         "the user is happy with the samples",
-        ("test_model", "fetch_results", "training_status", "open_preview_gallery", "generate_candidates", "review_candidates", "build_training_set", "propose_training_config"),
+        ("test_model", "run_eval", "judge_eval", "save_eval_suite", "list_eval_suites", "classify_failures", "generate_fixup_data", "run_brew_loop", "propose_next_stage", "review_rollouts", "fetch_results", "training_status", "open_preview_gallery", "generate_candidates", "review_candidates", "build_training_set", "propose_training_config"),
     ),
     Phase(
         "package", "🍾 Bottling",
