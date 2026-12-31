@@ -3,5 +3,5 @@
 # The local version suffix prevents replacement with a standard PyPI build.
 torch==2.9.1+rocmsdk20260116
 transformers==5.10.1
-accelerate==1.13.0
+accelerate==1.15.0
 peft==0.21.2
