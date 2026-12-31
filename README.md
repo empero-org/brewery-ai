@@ -36,7 +36,7 @@ a model before. If you have, it takes over the busywork.
 You need Python 3.10 or newer.
 
 ```bash
-pip install "brewery-ai @ git+https://github.com/empero-org/brewery-ai.git"
+pip install brewery-ai
 ```
 
 That is all a laptop needs. Training happens on the machine with the GPU, which can be a server you rent.
@@ -58,7 +58,7 @@ Install the training extras next to a PyTorch build for your hardware:
 
 | Your machine | Setup |
 |---|---|
-| NVIDIA GPU, Linux | `pip install "brewery-ai[train] @ git+https://github.com/empero-org/brewery-ai.git"` (brings CUDA PyTorch) |
+| NVIDIA GPU, Linux | `pip install "brewery-ai[train]"` (brings CUDA PyTorch) |
 | NVIDIA GPU, Windows | Run `pip install torch --index-url https://download.pytorch.org/whl/cu128` first, then the same command. The default Windows build of PyTorch is CPU-only |
 | AMD GPU (Linux or Windows) | Install the [ROCm build of PyTorch](https://pytorch.org/get-started/locally/) first (on Windows, [AMD's build](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/windows/install-pytorch.html)), then run the same command. On Windows, keep `PIP_CONSTRAINT=constraints-windows-rocm.txt` set so pip leaves AMD's PyTorch in place |
 | Apple Silicon or CPU only | Tiny test runs only. The brewmaster helps you rent a GPU for real models |
@@ -295,7 +295,7 @@ mypy are clean.
 | Hugging Face upload, Runpod and Vast.ai rentals | Mocked tests and clean failure paths only for 2.0.0 |
 | Kaggle notebooks | Unit-tested. Needs a live account |
 | Colab notebooks | Scaffolding only. Google ships no official headless API |
-| GitHub Actions | CI and release workflows checked locally (`actionlint`, release-gate tests), not yet run on GitHub |
+| GitHub release page | CI and PyPI publishing ran on GitHub for 2.0.0. The step that creates the release page failed; it is fixed but has not run again |
 | GRPO learning quality | GRPO runs and produces reward spread, but a longer run showed unstable loss/KL and no clear learning yet |
 | Active data selection | Strong on the synthetic selection proxy, mixed in real training benchmarks |
 

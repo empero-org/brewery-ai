@@ -15,24 +15,22 @@ rented server, or a Mac.
   `schedulefree` and `bitsandbytes` (8-bit optimizers, QLoRA). All are optional and detected at
   run time.
 
-## From GitHub
-
-Brewery is distributed from GitHub, not PyPI. Install a released wheel directly:
+## From PyPI
 
 ```bash
-pip install https://github.com/empero-org/brewery-ai/releases/download/v2.0.0/brewery_ai-2.0.0-py3-none-any.whl
-```
-
-Or install the current `main` branch:
-
-```bash
-pip install "brewery-ai @ git+https://github.com/empero-org/brewery-ai.git"
+pip install brewery-ai
 ```
 
 For training on the machine with the GPU:
 
 ```bash
-pip install "brewery-ai[train] @ git+https://github.com/empero-org/brewery-ai.git"
+pip install "brewery-ai[train]"
+```
+
+To install the current `main` branch instead of the latest release:
+
+```bash
+pip install "brewery-ai @ git+https://github.com/empero-org/brewery-ai.git"
 ```
 
 ## From a checkout

@@ -84,6 +84,7 @@ def test_release_workflow_checks_version_changelog_and_artifacts():
         "twine check dist/*",
         "/tmp/smoke/bin/brewery --version",
         "gh release create",
+        "GH_REPO: ${{ github.repository }}",
         "if: startsWith(github.ref, 'refs/tags/v')",
     ]:
         assert needle in text
