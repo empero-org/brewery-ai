@@ -148,7 +148,7 @@ jobs:
           /tmp/audit/bin/pip install --require-hashes -r requirements/ci-tools.txt
       - name: pip-audit (the package's runtime dependencies)
         run: |
-          /tmp/pkg/bin/pip freeze | grep -v -E '^(pip|setuptools|wheel)==' > /tmp/requirements-audit.txt
+          /tmp/pkg/bin/pip freeze | grep -v -E '^((pip|setuptools|wheel)==|brewery-ai @ )' > /tmp/requirements-audit.txt
           /tmp/audit/bin/pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --strict
 
   secrets:

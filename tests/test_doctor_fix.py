@@ -44,6 +44,7 @@ def test_triton_cache_dir_follows_the_environment(monkeypatch, tmp_path):
 def test_triton_cache_dir_defaults_under_home(monkeypatch, tmp_path):
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
     assert doctor.triton_cache_dir() == tmp_path / ".triton" / "cache"
 
 def test_triton_cache_status_flags_a_missing_directory(monkeypatch, tmp_path):
@@ -66,6 +67,7 @@ def test_triton_cache_status_flags_a_root_owned_cache(monkeypatch, tmp_path):
     cache.mkdir(parents=True)
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
     monkeypatch.setattr(os, "access", lambda path, mode: not str(path).endswith("cache"))
     status = doctor.triton_cache_status()
     assert status["exists"] is True
@@ -91,6 +93,7 @@ def test_fix_triton_cache_dir_redirects_an_unwritable_directory(monkeypatch, tmp
     cache.mkdir(parents=True)
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
     monkeypatch.setenv("BREWERY_AI_HOME", str(tmp_path / "config"))
     real_access = os.access
     monkeypatch.setattr(os, "access", lambda path, mode: False if str(path) == str(cache) else real_access(path, mode))

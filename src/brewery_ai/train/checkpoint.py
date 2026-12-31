@@ -625,7 +625,7 @@ def capture_rng_state() -> dict[str, Any]:
         name, keys, position, has_gauss, cached = np.random.get_state()
         state["numpy"] = {
             "name": str(name),
-            "keys": keys.tolist(),
+            "keys": np.asarray(keys).tolist(),
             "position": int(position),
             "has_gauss": int(has_gauss),
             "cached_gaussian": float(cached),

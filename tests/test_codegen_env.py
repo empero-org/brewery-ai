@@ -176,7 +176,7 @@ def test_the_environment_carries_the_headers(monkeypatch, tmp_path):
     monkeypatch.setattr(codegen, "system_include_dir", lambda: include)
 
     env = codegen.prepare_codegen_env({})
-    assert include.as_posix() in env.get("CPATH", "")
+    assert str(include) in env.get("CPATH", "")
 
 
 def test_a_machine_that_needs_nothing_gets_nothing(monkeypatch, tmp_path):
@@ -208,7 +208,7 @@ def test_an_existing_cpath_is_kept(monkeypatch, tmp_path):
 
     env = codegen.prepare_codegen_env({"CPATH": "/somewhere/else"})
     assert "/somewhere/else" in env["CPATH"]
-    assert include.as_posix() in env["CPATH"]
+    assert str(include) in env["CPATH"]
 
 
 # -- the doctor ---------------------------------------------------------------
