@@ -238,7 +238,7 @@ def build_training_set(
 ) -> dict[str, Any]:
     """Combine datasets (optionally capping each) into ``_sets/<set_name>/train.jsonl`` + ``eval.jsonl``."""
     rng = random.Random(seed)
-    combined: list[dict[str, Any]] = []
+    combined: list[tuple[dict[str, Any], int]] = []  # (record, repeat)
     used = []
     for part in parts:
         name = check_name(part["name"])
@@ -248,18 +248,21 @@ def build_training_set(
         if cap:
             records = records[: int(cap)]
         repeat = int(part.get("repeat", 1))
-        combined.extend(records * max(repeat, 1))
+        combined.extend((r, max(repeat, 1)) for r in records)
         used.append({"name": name, "records": len(records), "repeat": repeat})
     if not combined:
         raise ValueError("no records to train on")
-    kinds = {("image" if "image" in r else "trace" if "messages" in r else "completion" if "completion" in r else "text") for r in combined}
+    kinds = {("image" if "image" in r else "trace" if "messages" in r else "completion" if "completion" in r else "text") for r, _ in combined}
     if "image" in kinds and len(kinds) > 1:
         raise ValueError("image datasets cannot be mixed with text datasets")
     rng.shuffle(combined)
     n_eval = 0
     if "image" not in kinds and len(combined) >= 40 and eval_fraction > 0:
         n_eval = min(eval_max, max(1, int(len(combined) * eval_fraction)))
-    eval_records, train_records = combined[:n_eval], combined[n_eval:]
+    # Split first, upsample second: a repeated record must never sit in both train and eval.
+    eval_records = [r for r, _ in combined[:n_eval]]
+    train_records = [r for r, repeat in combined[n_eval:] for _ in range(repeat)]
+    rng.shuffle(train_records)
     out = set_dir(data_dir, set_name)
     out.mkdir(parents=True, exist_ok=True)
     train_path = out / "train.jsonl"
