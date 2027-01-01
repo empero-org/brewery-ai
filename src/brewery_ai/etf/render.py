@@ -339,7 +339,7 @@ class Renderer:
         if not reasoning_before_last or not self.drops_history_reasoning:
             return [record]
         out = []
-        for k in assistant_idx:
+        for k in assistant_idx[-1:] if record.get("train_on") == "last" else assistant_idx:
             if not msgs[k].get("train", True):
                 continue
             prefix = []
@@ -348,7 +348,7 @@ class Renderer:
                     m = {**m, "train": False}
                 prefix.append(m)
             out.append({**record, "messages": prefix})
-        return out
+        return out or [record]
 
     def render_text(self, record: dict[str, Any]) -> tuple[str, list[tuple[int, int]]]:
         """Render one trace; returns ``(text, trainable_char_spans)``."""
